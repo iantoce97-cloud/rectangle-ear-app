@@ -66,12 +66,111 @@ const SVG_LIBRARY_THUMB_SIZE = 96;
 const INTERIOR_IMPORTED_SVG_INITIAL_SCALE = 4;
 const projectSvgLibraryTextCache = new Map();
 
+// A linked SVG library item reads straight from the user's own folder on every call (via the File
+// System Access handle) instead of a cache, since the whole point is that editing the file outside
+// the app — or another project picking up the same folder — should be reflected immediately.
 const loadProjectSvgLibraryItemText = async (item) => {
   if (!item) return '';
+  if (item.source === 'linked') {
+    const file = await item.fileHandle.getFile();
+    return await file.text();
+  }
   if (projectSvgLibraryTextCache.has(item.id)) return projectSvgLibraryTextCache.get(item.id);
   const svgText = String(await item.loader() || '');
   projectSvgLibraryTextCache.set(item.id, svgText);
   return svgText;
+};
+
+// Persists the linked SVG library folder's FileSystemDirectoryHandle in IndexedDB (the only
+// browser storage that can hold a handle) so the link survives a reload — the user only has to
+// pick the folder once per browser profile, not once per session.
+const LINKED_SVG_LIBRARY_DB_NAME = 'rectangle-ear-app';
+const LINKED_SVG_LIBRARY_STORE_NAME = 'handles';
+const LINKED_SVG_LIBRARY_HANDLE_KEY = 'svgLibraryDir';
+
+const openLinkedSvgLibraryDb = () => new Promise((resolve, reject) => {
+  const request = indexedDB.open(LINKED_SVG_LIBRARY_DB_NAME, 1);
+  request.onupgradeneeded = () => {
+    if (!request.result.objectStoreNames.contains(LINKED_SVG_LIBRARY_STORE_NAME)) {
+      request.result.createObjectStore(LINKED_SVG_LIBRARY_STORE_NAME);
+    }
+  };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+
+const saveLinkedSvgLibraryHandle = async (handle) => {
+  const db = await openLinkedSvgLibraryDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(LINKED_SVG_LIBRARY_STORE_NAME, 'readwrite');
+    tx.objectStore(LINKED_SVG_LIBRARY_STORE_NAME).put(handle, LINKED_SVG_LIBRARY_HANDLE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+};
+
+const loadLinkedSvgLibraryHandle = async () => {
+  const db = await openLinkedSvgLibraryDb();
+  const handle = await new Promise((resolve, reject) => {
+    const tx = db.transaction(LINKED_SVG_LIBRARY_STORE_NAME, 'readonly');
+    const request = tx.objectStore(LINKED_SVG_LIBRARY_STORE_NAME).get(LINKED_SVG_LIBRARY_HANDLE_KEY);
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return handle;
+};
+
+const clearLinkedSvgLibraryHandle = async () => {
+  const db = await openLinkedSvgLibraryDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(LINKED_SVG_LIBRARY_STORE_NAME, 'readwrite');
+    tx.objectStore(LINKED_SVG_LIBRARY_STORE_NAME).delete(LINKED_SVG_LIBRARY_HANDLE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+};
+
+// Walks one level of subfolders in the linked directory (mirroring the built-in library's
+// Category/file.svg convention) plus any loose .svg files at the top, which fall under 'General'.
+// Folders are tracked separately from items so a freshly created, still-empty category is still
+// selectable in the UI rather than disappearing until it has at least one file in it.
+const scanLinkedSvgLibraryDir = async (dirHandle) => {
+  const items = [];
+  const folders = [];
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (handle.kind === 'file' && name.toLowerCase().endsWith('.svg')) {
+      items.push({
+        id: `linked:General/${name}`,
+        name: name.replace(/\.svg$/i, '').replace(/[-_]+/g, ' '),
+        folder: 'General',
+        fileName: name,
+        dirHandle,
+        fileHandle: handle,
+        source: 'linked'
+      });
+    } else if (handle.kind === 'directory') {
+      folders.push(name);
+      for await (const [fileName, fileHandle] of handle.entries()) {
+        if (fileHandle.kind !== 'file' || !fileName.toLowerCase().endsWith('.svg')) continue;
+        items.push({
+          id: `linked:${name}/${fileName}`,
+          name: fileName.replace(/\.svg$/i, '').replace(/[-_]+/g, ' '),
+          folder: name,
+          fileName,
+          dirHandle: handle,
+          fileHandle,
+          source: 'linked'
+        });
+      }
+    }
+  }
+  return {
+    items: items.sort((a, b) => a.name.localeCompare(b.name)),
+    folders: folders.sort((a, b) => a.localeCompare(b))
+  };
 };
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
@@ -294,6 +393,14 @@ export default function App() {
   const [selectedInteriorSvgLibraryFolder, setSelectedInteriorSvgLibraryFolder] = useState(projectSvgLibraryFolders[0] || 'General');
   const [svgLibraryThumbnails, setSvgLibraryThumbnails] = useState({});
   const [expandedSvgLibraryThumbnail, setExpandedSvgLibraryThumbnail] = useState(null);
+  // 'unsupported' (no File System Access API) | 'disconnected' | 'needs-permission' (handle saved
+  // from a prior session but not yet re-granted) | 'connected' | 'error'.
+  const [linkedSvgLibraryStatus, setLinkedSvgLibraryStatus] = useState('disconnected');
+  const [linkedSvgLibraryHandle, setLinkedSvgLibraryHandle] = useState(null);
+  const [linkedSvgLibraryItems, setLinkedSvgLibraryItems] = useState([]);
+  const [linkedSvgLibraryFolders, setLinkedSvgLibraryFolders] = useState([]);
+  const [linkedSvgLibraryError, setLinkedSvgLibraryError] = useState('');
+  const [linkedSvgLibraryBusy, setLinkedSvgLibraryBusy] = useState(false);
   const [savedInteriorBoards, setSavedInteriorBoards] = useState(() => {
     if (typeof localStorage === 'undefined') return [];
     try {
@@ -765,7 +872,19 @@ export default function App() {
 
   const transformPoints = (pointsArray) => pointsArray.map(transformPoint);
   const interiorMargin = Math.max(0, n(interiorMarginInput, 30));
-  const visibleProjectSvgLibraryItems = projectSvgLibraryItems.filter(item => item.folder === selectedInteriorSvgLibraryFolder);
+  // Built-in items (bundled with the app) plus whatever's in the user's linked folder, merged into
+  // one list so a category can mix shipped-with-the-app designs and the user's own. Folder options
+  // in the UI are the union of both sources' folder names.
+  const allSvgLibraryItems = [
+    ...projectSvgLibraryItems.map(item => ({ ...item, source: 'builtin' })),
+    ...linkedSvgLibraryItems
+  ];
+  const combinedSvgLibraryFolders = Array.from(new Set([
+    ...projectSvgLibraryFolders,
+    ...linkedSvgLibraryFolders,
+    ...linkedSvgLibraryItems.map(item => item.folder)
+  ])).sort((a, b) => a.localeCompare(b));
+  const visibleProjectSvgLibraryItems = allSvgLibraryItems.filter(item => item.folder === selectedInteriorSvgLibraryFolder);
   const eraserSize = Math.max(1, n(eraserSizeInput, 20));
 
   const angleFromOffset = (offset) => clamp(90 + Math.atan(offset / safeWidth) * 180 / Math.PI, 30, 150);
@@ -4207,38 +4326,6 @@ export default function App() {
     bounds.y + bounds.height / 2
   ];
 
-  // Axis-aligned bounding box of the shape's OWN rect after rotation is applied — used for the
-  // selection outline/handles so they visually tighten/expand around the rotated shape instead of
-  // staying pinned to the un-rotated bounds.
-  const getInteriorRotatedBounds = (design, bounds) => {
-    const rotation = n(design?.rotation, 0);
-    if (!rotation) return bounds;
-
-    const [cx, cy] = getInteriorTransformCenter(bounds);
-    const rad = rotation * Math.PI / 180;
-    const cos = Math.cos(rad);
-    const sin = Math.sin(rad);
-    const corners = [
-      [bounds.x, bounds.y],
-      [bounds.x + bounds.width, bounds.y],
-      [bounds.x + bounds.width, bounds.y + bounds.height],
-      [bounds.x, bounds.y + bounds.height]
-    ].map(([px, py]) => {
-      const dx = px - cx;
-      const dy = py - cy;
-      return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
-    });
-
-    const xs = corners.map(point => point[0]);
-    const ys = corners.map(point => point[1]);
-    return {
-      x: Math.min(...xs),
-      y: Math.min(...ys),
-      width: Math.max(...xs) - Math.min(...xs),
-      height: Math.max(...ys) - Math.min(...ys)
-    };
-  };
-
   const getInteriorDesignTransformMatrix = (design, bounds = getInteriorObjectBounds(design)) => {
     const [cx, cy] = getInteriorTransformCenter(bounds);
     const angle = n(design?.rotation, 0) * Math.PI / 180;
@@ -4347,13 +4434,13 @@ export default function App() {
     }
 
     if (design.kind === 'patternAlongPath') {
-      const uniformScale = (scaleX + scaleY) / 2;
+      // Resizing only stretches the path the motifs are repeated along — motifWidth/motifHeight
+      // and the perpendicular offset are left alone, so each repeated instance keeps its own fixed
+      // size and only the spacing between them (which already auto-fills the path's new length,
+      // since placement spreads the same `count` evenly across it) changes.
       return {
         ...next,
         pathPoints: (design.pathPoints || []).map(point => transformPoint(point[0], point[1])),
-        motifWidth: Math.max(1, n(design.motifWidth, 20) * uniformScale),
-        motifHeight: Math.max(1, n(design.motifHeight, 20) * uniformScale),
-        offset: n(design.offset, 0) * uniformScale,
         ...(design.bendPoints ? { bendPoints: design.bendPoints.map(point => transformPoint(point[0], point[1])) } : {})
       };
     }
@@ -5809,6 +5896,236 @@ export default function App() {
     };
   }, [interiorOverlayPanel, selectedInteriorSvgLibraryFolder, visibleProjectSvgLibraryItems, svgLibraryThumbnails]);
 
+  // On load, pick back up whatever folder was linked last session (if the browser still has the
+  // handle in IndexedDB) without making the user re-pick it — but re-granting access after a
+  // restart needs a user gesture, so this only auto-connects when the permission is still live;
+  // otherwise it surfaces 'needs-permission' and a button does the (user-gesture-gated) re-ask.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
+      setLinkedSvgLibraryStatus('unsupported');
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const handle = await loadLinkedSvgLibraryHandle();
+        if (!handle || cancelled) return;
+        const permission = await handle.queryPermission({ mode: 'readwrite' });
+        if (cancelled) return;
+        setLinkedSvgLibraryHandle(handle);
+        if (permission === 'granted') {
+          const { items, folders } = await scanLinkedSvgLibraryDir(handle);
+          if (cancelled) return;
+          setLinkedSvgLibraryItems(items);
+          setLinkedSvgLibraryFolders(folders);
+          setLinkedSvgLibraryStatus('connected');
+        } else {
+          setLinkedSvgLibraryStatus('needs-permission');
+        }
+      } catch {
+        // No stored handle yet, or IndexedDB unavailable — stays 'disconnected'.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refreshLinkedSvgLibrary = async (handle) => {
+    const { items, folders } = await scanLinkedSvgLibraryDir(handle);
+    setLinkedSvgLibraryItems(items);
+    setLinkedSvgLibraryFolders(folders);
+  };
+
+  const connectSvgLibraryFolder = async () => {
+    setLinkedSvgLibraryError('');
+    let handle;
+    try {
+      handle = await window.showDirectoryPicker({ id: 'svg-library', mode: 'readwrite' });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      setLinkedSvgLibraryError(`Could not open that folder (${err?.name || 'Error'}: ${err?.message || 'unknown'}).`);
+      setLinkedSvgLibraryStatus('error');
+      return;
+    }
+
+    try {
+      setLinkedSvgLibraryHandle(handle);
+      await refreshLinkedSvgLibrary(handle);
+      setLinkedSvgLibraryStatus('connected');
+    } catch (err) {
+      setLinkedSvgLibraryError(`Linked the folder, but couldn't read its contents (${err?.name || 'Error'}: ${err?.message || 'unknown'}).`);
+      setLinkedSvgLibraryStatus('error');
+      return;
+    }
+
+    // Remembering the folder for next session is best-effort — if IndexedDB is unavailable
+    // (private browsing, storage disabled) the folder still works fine for this session.
+    try {
+      await saveLinkedSvgLibraryHandle(handle);
+    } catch {
+      // Ignored — see above.
+    }
+  };
+
+  const reconnectSvgLibraryFolder = async () => {
+    if (!linkedSvgLibraryHandle) return;
+    setLinkedSvgLibraryError('');
+    try {
+      const permission = await linkedSvgLibraryHandle.requestPermission({ mode: 'readwrite' });
+      if (permission !== 'granted') {
+        setLinkedSvgLibraryError('Access to the linked folder was not granted.');
+        return;
+      }
+      await refreshLinkedSvgLibrary(linkedSvgLibraryHandle);
+      setLinkedSvgLibraryStatus('connected');
+    } catch {
+      setLinkedSvgLibraryError('Could not reconnect to the linked folder.');
+    }
+  };
+
+  const disconnectSvgLibraryFolder = async () => {
+    await clearLinkedSvgLibraryHandle();
+    setLinkedSvgLibraryHandle(null);
+    setLinkedSvgLibraryItems([]);
+    setLinkedSvgLibraryFolders([]);
+    setLinkedSvgLibraryStatus('disconnected');
+    setLinkedSvgLibraryError('');
+    if (!projectSvgLibraryFolders.includes(selectedInteriorSvgLibraryFolder)) {
+      setSelectedInteriorSvgLibraryFolder(projectSvgLibraryFolders[0] || 'General');
+    }
+  };
+
+  // Picks a non-colliding file name inside `dirHandle` by appending " (2)", " (3)", ... — so
+  // importing a same-named SVG never silently overwrites something already in the library.
+  const getUniqueLinkedSvgFileName = async (dirHandle, desiredName) => {
+    const existing = new Set();
+    for await (const name of dirHandle.keys()) existing.add(name);
+    if (!existing.has(desiredName)) return desiredName;
+    const extIndex = desiredName.lastIndexOf('.');
+    const base = extIndex === -1 ? desiredName : desiredName.slice(0, extIndex);
+    const ext = extIndex === -1 ? '' : desiredName.slice(extIndex);
+    let attempt = 2;
+    while (existing.has(`${base} (${attempt})${ext}`)) attempt++;
+    return `${base} (${attempt})${ext}`;
+  };
+
+  // Shared by both "Add SVGs" (reading from File objects) and "Save to SVG library" (writing a
+  // freshly generated SVG string) — picks a non-colliding name inside the category and writes it.
+  const writeSvgTextToLinkedLibrary = async (categoryHandle, desiredFileName, svgText) => {
+    const fileName = await getUniqueLinkedSvgFileName(categoryHandle, desiredFileName);
+    const fileHandle = await categoryHandle.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(svgText);
+    await writable.close();
+    return fileName;
+  };
+
+  const addFilesToLinkedSvgLibrary = async (fileList, folderName) => {
+    if (!linkedSvgLibraryHandle || !fileList?.length) return;
+    setLinkedSvgLibraryBusy(true);
+    setLinkedSvgLibraryError('');
+    try {
+      const categoryHandle = await linkedSvgLibraryHandle.getDirectoryHandle(folderName, { create: true });
+      for (const file of Array.from(fileList)) {
+        if (!file.name.toLowerCase().endsWith('.svg')) continue;
+        await writeSvgTextToLinkedLibrary(categoryHandle, file.name, await file.text());
+      }
+      await refreshLinkedSvgLibrary(linkedSvgLibraryHandle);
+      setSelectedInteriorSvgLibraryFolder(folderName);
+    } catch {
+      setLinkedSvgLibraryError('Could not add those files to the linked folder.');
+    } finally {
+      setLinkedSvgLibraryBusy(false);
+    }
+  };
+
+  // Converts the currently selected interior design(s) into a standalone SVG (flattened to plain
+  // filled paths, same way DXF export flattens contours) and writes it into the linked library —
+  // the mirror-image operation of "Add SVGs"/dragging a library item onto the canvas.
+  const saveSelectedInteriorDesignToSvgLibrary = async () => {
+    if (!linkedSvgLibraryHandle) return;
+    const ids = selectedInteriorDesignIds.length
+      ? selectedInteriorDesignIds
+      : (selectedInteriorDesignId ? [selectedInteriorDesignId] : []);
+    if (!ids.length) return;
+
+    const selected = interiorDesignsRef.current.filter(design => ids.includes(design.id));
+    if (!selected.length) return;
+
+    const exportData = collectInteriorDesignContours(selected, { includeLivePattern: false });
+    const closedContours = exportData.contours.filter(contour => contour.closed && (contour.points || []).length >= 3);
+    const bbox = getContoursBoundingBox(closedContours);
+    if (!closedContours.length || !bbox) {
+      window.alert('Nothing in the current selection can be saved as an SVG.');
+      return;
+    }
+
+    const padding = 2;
+    const width = Math.max(1, bbox.maxX - bbox.minX) + padding * 2;
+    const height = Math.max(1, bbox.maxY - bbox.minY) + padding * 2;
+    const normalizedContours = closedContours.map(contour => ({
+      ...contour,
+      points: contour.points.map(([x, y]) => [x - bbox.minX + padding, y - bbox.minY + padding])
+    }));
+    const pathD = normalizedContours.map(contour => {
+      const [first, ...rest] = contour.points;
+      const segments = rest.map(([x, y]) => `L ${x} ${y}`).join(' ');
+      return `M ${first[0]} ${first[1]} ${segments} Z`;
+    }).join(' ');
+
+    const defaultName = selected.length === 1 ? (selected[0].name || 'My design') : 'My design';
+    const name = window.prompt('Save to SVG library as', defaultName);
+    if (!name) return;
+    const trimmedName = name.trim().replace(/[\\/:*?"<>|]+/g, '-');
+    if (!trimmedName) return;
+
+    const svgText = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><path d="${pathD}" fill="#000000" fill-rule="nonzero"/></svg>`;
+    const folderName = selectedInteriorSvgLibraryFolder || 'General';
+
+    setLinkedSvgLibraryBusy(true);
+    setLinkedSvgLibraryError('');
+    try {
+      const categoryHandle = await linkedSvgLibraryHandle.getDirectoryHandle(folderName, { create: true });
+      await writeSvgTextToLinkedLibrary(categoryHandle, `${trimmedName}.svg`, svgText);
+      await refreshLinkedSvgLibrary(linkedSvgLibraryHandle);
+      setSelectedInteriorSvgLibraryFolder(folderName);
+    } catch {
+      setLinkedSvgLibraryError('Could not save that design to the linked folder.');
+    } finally {
+      setLinkedSvgLibraryBusy(false);
+    }
+  };
+
+  const createLinkedSvgLibraryCategory = async (name) => {
+    const trimmed = name.trim();
+    if (!linkedSvgLibraryHandle || !trimmed) return;
+    try {
+      await linkedSvgLibraryHandle.getDirectoryHandle(trimmed, { create: true });
+      setSelectedInteriorSvgLibraryFolder(trimmed);
+      await refreshLinkedSvgLibrary(linkedSvgLibraryHandle);
+    } catch {
+      setLinkedSvgLibraryError('Could not create that category.');
+    }
+  };
+
+  const deleteLinkedSvgLibraryItem = async (item) => {
+    if (item.source !== 'linked') return;
+    try {
+      await item.dirHandle.removeEntry(item.fileName);
+      setSvgLibraryThumbnails(prev => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      await refreshLinkedSvgLibrary(linkedSvgLibraryHandle);
+    } catch {
+      setLinkedSvgLibraryError('Could not delete that file.');
+    }
+  };
+
   const validateInteriorSvg = (svgText) => {
     const warnings = [];
     const parser = new DOMParser();
@@ -6235,7 +6552,7 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
 
-    const libraryItem = projectSvgLibraryItems.find(item => item.id === libraryId);
+    const libraryItem = allSvgLibraryItems.find(item => item.id === libraryId);
     if (!libraryItem) return;
 
     const svgText = await loadProjectSvgLibraryItemText(libraryItem);
@@ -7976,15 +8293,26 @@ export default function App() {
     return Boolean(fill) && fill !== 'none' && (!stroke || stroke === 'none');
   };
 
+  // Non-visual SVG elements don't count as "content" when deciding whether stripping a detected
+  // background rect would leave anything behind — an SVG of just [rect, defs] is still only one
+  // real shape.
+  const NON_VISUAL_SVG_TAGS = new Set(['defs', 'style', 'title', 'desc', 'metadata', 'symbol', 'clippath', 'mask', 'lineargradient', 'radialgradient', 'pattern', 'filter', 'marker']);
+
   const removeSvgCanvasBackground = (svgText) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(svgText || '', 'image/svg+xml');
     const svg = doc.querySelector('svg');
     if (!svg || doc.querySelector('parsererror')) return svgText;
 
-    Array.from(svg.children).forEach(child => {
-      if (isSvgCanvasBackgroundRect(child, svg)) child.remove();
-    });
+    const visualChildren = Array.from(svg.children).filter(child => (
+      !NON_VISUAL_SVG_TAGS.has((child.tagName || '').toLowerCase())
+    ));
+    const backgroundCandidates = visualChildren.filter(child => isSvgCanvasBackgroundRect(child, svg));
+    // Only strip it if something else would still be left to show — otherwise a single
+    // full-canvas rect isn't a background placeholder, it's the actual artwork (e.g. a solid icon).
+    if (backgroundCandidates.length && backgroundCandidates.length < visualChildren.length) {
+      backgroundCandidates.forEach(child => child.remove());
+    }
 
     return new XMLSerializer().serializeToString(svg);
   };
@@ -9586,15 +9914,41 @@ export default function App() {
     ];
   };
 
-  // Samples the circular arc fitted through the 3 bend-line control points (reusing the same
-  // 3-point-arc circle fit the "3-point arc" drawing tool already uses), then arc-length
-  // parametrizes it (reusing the same cumulative-length walk Pattern-along-path already uses) so
-  // points can be placed at a given fraction of the way along the curve.
+  // Samples a smooth curve running through every bend-line control point, in order. Exactly 3
+  // points keeps the original circular-arc fit (the same "3-point arc" circle fit the drawing tool
+  // uses) so existing bend lines look identical; 4+ points switches to a Catmull-Rom spline, which
+  // (unlike a single circle) passes through every control point while staying smooth between them.
+  // Either way the result is then arc-length parametrized (reusing the same cumulative-length walk
+  // Pattern-along-path already uses) so points can be placed at a given fraction along the curve.
+  const sampleCatmullRomSpline = (points, samplesPerSegment = 24) => {
+    const at = (i) => points[clamp(i, 0, points.length - 1)];
+    const result = [];
+    for (let i = 0; i < points.length - 1; i++) {
+      const [x0, y0] = at(i - 1);
+      const [x1, y1] = at(i);
+      const [x2, y2] = at(i + 1);
+      const [x3, y3] = at(i + 2);
+      const segmentSamples = i === points.length - 2 ? samplesPerSegment + 1 : samplesPerSegment;
+      for (let s = 0; s < segmentSamples; s++) {
+        const t = s / samplesPerSegment;
+        const t2 = t * t;
+        const t3 = t2 * t;
+        const x = 0.5 * ((2 * x1) + (-x0 + x2) * t + (2 * x0 - 5 * x1 + 4 * x2 - x3) * t2 + (-x0 + 3 * x1 - 3 * x2 + x3) * t3);
+        const y = 0.5 * ((2 * y1) + (-y0 + y2) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2 + (-y0 + 3 * y1 - 3 * y2 + y3) * t3);
+        result.push([x, y]);
+      }
+    }
+    return result;
+  };
+
   const getBendCurveSamples = (bendPoints) => {
     if (!bendPoints || bendPoints.length < 3) return null;
-    const [[x1, y1], [x2, y2], [x3, y3]] = bendPoints;
-    const arcData = getInteriorThreePointArcData({ x1, y1, x2, y2, x3, y3 }, 72);
-    const curvePoints = arcData.points;
+    const curvePoints = bendPoints.length === 3
+      ? (() => {
+        const [[x1, y1], [x2, y2], [x3, y3]] = bendPoints;
+        return getInteriorThreePointArcData({ x1, y1, x2, y2, x3, y3 }, 72).points;
+      })()
+      : sampleCatmullRomSpline(bendPoints);
     const lengths = getPathCumulativeLengths(curvePoints);
     const total = lengths[lengths.length - 1];
     return { curvePoints, lengths, total };
@@ -9760,6 +10114,38 @@ export default function App() {
         : getContoursBoundingBox(design.contours || []);
     if (!bbox) return;
     updateInteriorDesign(design.id, { bendPoints: getDefaultBendPoints(bbox) });
+  };
+
+  // Inserts one more draggable control point into the bend line, for finer control than the
+  // default 3 points allow — e.g. an S-curve needs at least 4. Splits whichever pair of adjacent
+  // points is furthest apart and drops the new point at their midpoint, so it starts close to the
+  // curve rather than popping in somewhere unrelated to the current shape.
+  const addInteriorBendPoint = (design) => {
+    const points = design.bendPoints;
+    if (!points || points.length < 2) return;
+    let bestIndex = 0;
+    let bestDist = -1;
+    for (let i = 0; i < points.length - 1; i++) {
+      const dist = Math.hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+      if (dist > bestDist) {
+        bestDist = dist;
+        bestIndex = i;
+      }
+    }
+    const mid = [
+      (points[bestIndex][0] + points[bestIndex + 1][0]) / 2,
+      (points[bestIndex][1] + points[bestIndex + 1][1]) / 2
+    ];
+    const nextPoints = [...points.slice(0, bestIndex + 1), mid, ...points.slice(bestIndex + 1)];
+    updateInteriorDesign(design.id, { bendPoints: nextPoints });
+  };
+
+  // Removes one interior bend-line control point (never the first/last, which anchor the curve's
+  // ends). Kept at a minimum of 3 points since that's the smallest a bend curve supports.
+  const removeInteriorBendPoint = (design, index) => {
+    const points = design.bendPoints;
+    if (!points || points.length <= 3 || index <= 0 || index >= points.length - 1) return;
+    updateInteriorDesign(design.id, { bendPoints: points.filter((_, i) => i !== index) });
   };
 
   // When "alternate" is on, every other instance is mirrored (1 normal, 1 mirrored, ...),
@@ -12944,6 +13330,17 @@ export default function App() {
                 >
                   Clip
                 </button>
+                <button
+                  type="button"
+                  disabled={linkedSvgLibraryStatus !== 'connected' || linkedSvgLibraryBusy}
+                  onClick={saveSelectedInteriorDesignToSvgLibrary}
+                  className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                  title={linkedSvgLibraryStatus === 'connected'
+                    ? 'Save the selected shape(s) as a new SVG in your linked library folder'
+                    : 'Link a folder in the SVG Library panel first'}
+                >
+                  Save to library
+                </button>
 
                 {isImportedInteriorSvg(selectedInteriorDesign) && (
                   <button
@@ -12993,12 +13390,23 @@ export default function App() {
                     title={selectedInteriorDesign.bendPoints
                       ? 'Remove the bend line and flatten back to the original shape'
                       : (isInteriorGroup(selectedInteriorDesign)
-                        ? 'Add a draggable 3-point bend line through the middle of the group — every shape inside follows it as you drag the points'
+                        ? 'Add a draggable bend line through the middle of the group — every shape inside follows it as you drag the points'
                         : selectedInteriorDesign.kind === 'patternAlongPath'
-                          ? 'Add a draggable 3-point bend line through the middle of the pattern — every repeated instance follows it as you drag the points'
-                          : 'Add a draggable 3-point bend line through the middle of the shape — drag the points to reshape it')}
+                          ? 'Add a draggable bend line through the middle of the pattern — every repeated instance follows it as you drag the points'
+                          : 'Add a draggable bend line through the middle of the shape — drag the points to reshape it')}
                   >
                     {selectedInteriorDesign.bendPoints ? 'Remove bend line' : 'Add bend line'}
+                  </button>
+                )}
+
+                {(selectedInteriorDesign.kind === 'editableSvg' || selectedInteriorDesign.kind === 'patternAlongPath' || isInteriorGroup(selectedInteriorDesign)) && selectedInteriorDesign.bendPoints && (
+                  <button
+                    type="button"
+                    onClick={() => addInteriorBendPoint(selectedInteriorDesign)}
+                    className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    title="Add another bend-line control point for finer control (right-click a point to remove it)"
+                  >
+                    Add bend point
                   </button>
                 )}
 
@@ -13368,6 +13776,99 @@ export default function App() {
                 open={interiorOverlayPanel === 'svgLibrary'}
                 onOpenChange={(isOpen) => setInteriorOverlayPanel(isOpen ? 'svgLibrary' : null)}
               >
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-2 text-[11px] text-slate-600 space-y-1.5">
+                  {linkedSvgLibraryStatus === 'unsupported' && (
+                    <p className="text-slate-500">
+                      Your browser can't link a local folder (needs Chrome or Edge) — only the built-in library is available here.
+                    </p>
+                  )}
+                  {linkedSvgLibraryStatus === 'disconnected' && (
+                    <>
+                      <p className="text-slate-500">
+                        Link a folder on your computer to add your own SVGs. Put it inside Dropbox/OneDrive/Google Drive to have the same library everywhere you open this app.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={connectSvgLibraryFolder}
+                        className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Link a folder
+                      </button>
+                    </>
+                  )}
+                  {linkedSvgLibraryStatus === 'needs-permission' && (
+                    <>
+                      <p className="text-amber-700">
+                        Linked folder "{linkedSvgLibraryHandle?.name}" needs access granted again this session.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={reconnectSvgLibraryFolder}
+                        className="w-full rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                      >
+                        Reconnect
+                      </button>
+                    </>
+                  )}
+                  {linkedSvgLibraryStatus === 'error' && (
+                    <button
+                      type="button"
+                      onClick={connectSvgLibraryFolder}
+                      className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Try linking a folder again
+                    </button>
+                  )}
+                  {linkedSvgLibraryStatus === 'connected' && (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-slate-700" title={linkedSvgLibraryHandle?.name}>
+                          📁 {linkedSvgLibraryHandle?.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={disconnectSvgLibraryFolder}
+                          className="shrink-0 text-[10px] font-semibold text-slate-400 hover:text-red-600"
+                          title="Unlink this folder (your files stay on disk, untouched)"
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <label className="flex-1 cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1.5 text-center text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                          {linkedSvgLibraryBusy ? 'Adding…' : 'Add SVGs'}
+                          <input
+                            type="file"
+                            accept=".svg"
+                            multiple
+                            hidden
+                            disabled={linkedSvgLibraryBusy}
+                            onChange={(e) => {
+                              // e.target.files is a *live* FileList — resetting .value right after
+                              // (so the same file can be re-picked later) clears it in place, so
+                              // snapshot the actual File objects into a plain array first.
+                              const files = Array.from(e.target.files || []);
+                              e.target.value = '';
+                              addFilesToLinkedSvgLibrary(files, selectedInteriorSvgLibraryFolder);
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const name = window.prompt('New category name');
+                            if (name) createLinkedSvgLibraryCategory(name);
+                          }}
+                          className="flex-1 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          New category
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {linkedSvgLibraryError && <p className="text-red-600">{linkedSvgLibraryError}</p>}
+                </div>
+
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-[11px] font-medium text-slate-500">Folder</label>
                   <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
@@ -13379,7 +13880,7 @@ export default function App() {
                   onChange={e => setSelectedInteriorSvgLibraryFolder(e.target.value)}
                   className="w-full rounded-md border bg-white p-1.5 text-sm text-slate-900"
                 >
-                  {projectSvgLibraryFolders.map(folder => (
+                  {combinedSvgLibraryFolders.map(folder => (
                     <option key={folder} value={folder}>{folder}</option>
                   ))}
                 </select>
@@ -13393,74 +13894,92 @@ export default function App() {
                     {visibleProjectSvgLibraryItems.map(item => {
                       const thumbnail = svgLibraryThumbnails[item.id];
                       return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          draggable
-                          onDragStart={(e) => {
-                            interiorSvgLibraryDragRef.current = true;
-                            interiorSvgLibraryDragItemRef.current = item.id;
-                            e.dataTransfer.setData(INTERIOR_SVG_LIBRARY_DRAG_TYPE, item.id);
-                            e.dataTransfer.setData('text/plain', item.id);
-                            e.dataTransfer.effectAllowed = 'copy';
-                          }}
-                          onDragEnd={() => {
-                            window.setTimeout(() => {
-                              interiorSvgLibraryDragRef.current = false;
-                              interiorSvgLibraryDragItemRef.current = null;
-                            }, 0);
-                          }}
-                          onClick={async () => {
-                            if (interiorSvgLibraryDragRef.current) return;
-                            const svgText = await loadProjectSvgLibraryItemText(item);
-                            addInteriorSvgDesignFromText(svgText, item.name);
-                          }}
-                          onMouseDown={async (e) => {
-                            if (e.button !== 1 || !thumbnail) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const svgText = await loadProjectSvgLibraryItemText(item);
-                            setExpandedSvgLibraryThumbnail({
-                              src: svgTextToDataUrl(removeSvgCanvasBackground(svgText)),
-                              name: item.name
-                            });
-                          }}
-                          onMouseUp={(e) => {
-                            if (e.button === 1) {
+                        <div key={item.id} className="group relative">
+                          <button
+                            type="button"
+                            draggable
+                            onDragStart={(e) => {
+                              interiorSvgLibraryDragRef.current = true;
+                              interiorSvgLibraryDragItemRef.current = item.id;
+                              e.dataTransfer.setData(INTERIOR_SVG_LIBRARY_DRAG_TYPE, item.id);
+                              e.dataTransfer.setData('text/plain', item.id);
+                              e.dataTransfer.effectAllowed = 'copy';
+                            }}
+                            onDragEnd={() => {
+                              window.setTimeout(() => {
+                                interiorSvgLibraryDragRef.current = false;
+                                interiorSvgLibraryDragItemRef.current = null;
+                              }, 0);
+                            }}
+                            onClick={async () => {
+                              if (interiorSvgLibraryDragRef.current) return;
+                              const svgText = await loadProjectSvgLibraryItemText(item);
+                              addInteriorSvgDesignFromText(svgText, item.name);
+                            }}
+                            onMouseDown={async (e) => {
+                              if (e.button !== 1 || !thumbnail) return;
                               e.preventDefault();
                               e.stopPropagation();
-                              setExpandedSvgLibraryThumbnail(null);
-                            }
-                          }}
-                          onAuxClick={(e) => {
-                            if (e.button === 1) {
-                              e.preventDefault();
-                              e.stopPropagation();
-                            }
-                          }}
-                          className="rounded-md border border-slate-200 bg-slate-50 p-1.5 text-left text-[11px] text-slate-700 transition hover:border-blue-200 hover:bg-blue-50"
-                          title="Click to insert centered, drag into the workspace, or hold middle mouse for large preview"
-                        >
-                          <span className="flex h-16 w-full items-center justify-center overflow-hidden rounded border border-slate-200 bg-white">
-                            {thumbnail ? (
-                              <img
-                                src={thumbnail}
-                                alt=""
-                                className="h-full w-full scale-125 object-contain"
-                                draggable={false}
-                              />
-                            ) : (
-                              <span className="text-[10px] font-medium text-slate-400">Loading</span>
-                            )}
-                          </span>
-                          <span className="mt-1 block truncate font-medium">{item.name}</span>
-                        </button>
+                              const svgText = await loadProjectSvgLibraryItemText(item);
+                              setExpandedSvgLibraryThumbnail({
+                                src: svgTextToDataUrl(removeSvgCanvasBackground(svgText)),
+                                name: item.name
+                              });
+                            }}
+                            onMouseUp={(e) => {
+                              if (e.button === 1) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setExpandedSvgLibraryThumbnail(null);
+                              }
+                            }}
+                            onAuxClick={(e) => {
+                              if (e.button === 1) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                              }
+                            }}
+                            className="w-full rounded-md border border-slate-200 bg-slate-50 p-1.5 text-left text-[11px] text-slate-700 transition hover:border-blue-200 hover:bg-blue-50"
+                            title="Click to insert centered, drag into the workspace, or hold middle mouse for large preview"
+                          >
+                            <span className="flex h-16 w-full items-center justify-center overflow-hidden rounded border border-slate-200 bg-white">
+                              {thumbnail ? (
+                                <img
+                                  src={thumbnail}
+                                  alt=""
+                                  className="h-full w-full scale-125 object-contain"
+                                  draggable={false}
+                                />
+                              ) : (
+                                <span className="text-[10px] font-medium text-slate-400">Loading</span>
+                              )}
+                            </span>
+                            <span className="mt-1 block truncate font-medium">{item.name}</span>
+                          </button>
+                          {item.source === 'linked' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (window.confirm(`Delete "${item.name}" from your linked folder?`)) {
+                                  deleteLinkedSvgLibraryItem(item);
+                                }
+                              }}
+                              className="absolute right-1 top-1 hidden h-5 w-5 items-center justify-center rounded-full bg-white/90 text-red-600 shadow hover:bg-red-50 group-hover:flex"
+                              title="Delete this file from your linked folder"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
                 ) : (
                   <div className="rounded-md border border-dashed border-slate-200 bg-slate-50 p-2 text-[11px] leading-relaxed text-slate-500">
-                    Add SVG files to <span className="font-mono text-slate-600">src/assets/svg-library</span>.
+                    {linkedSvgLibraryStatus === 'connected'
+                      ? 'No SVGs in this category yet — use "Add SVGs" above.'
+                      : <>Add SVG files to <span className="font-mono text-slate-600">src/assets/svg-library</span>, or link a folder above.</>}
                   </div>
                 )}
               </Section>
@@ -13592,7 +14111,10 @@ export default function App() {
                   const strokeWidth = Math.max(0.5, n(design.thickness, 8)) * scale;
                   const arcBandPoints = design.kind === 'arc' ? getInteriorArcBandPoints(design) : [];
                   const objectTransform = getInteriorSvgTransform(design, bounds);
-                  const rotatedOutlineBounds = getInteriorRotatedBounds(design, bounds);
+                  const [outlineCx, outlineCy] = getInteriorTransformCenter(bounds);
+                  const selectionOutlineTransform = n(design.rotation, 0)
+                    ? `rotate(${n(design.rotation, 0)} ${outlineCx * scale} ${outlineCy * scale})`
+                    : undefined;
 
                   return (
                     <g key={design.id} pointerEvents={(activeInteriorShapeTool || activeTool === 'measure' || activeTool === 'angle') ? 'none' : 'auto'}>
@@ -13714,19 +14236,19 @@ export default function App() {
                       )}
 
                       {selected && selectedInteriorDesignIds.length <= 1 && !showInteriorExportPreview && (
-                        <g>
+                        <g transform={selectionOutlineTransform}>
                           <rect
-                            x={rotatedOutlineBounds.x * scale}
-                            y={rotatedOutlineBounds.y * scale}
-                            width={rotatedOutlineBounds.width * scale}
-                            height={rotatedOutlineBounds.height * scale}
+                            x={bounds.x * scale}
+                            y={bounds.y * scale}
+                            width={bounds.width * scale}
+                            height={bounds.height * scale}
                             fill="none"
                             stroke="#2563eb"
                             strokeWidth={1.5 / viewZoom}
                             strokeDasharray={`${5 / viewZoom} ${4 / viewZoom}`}
                             pointerEvents="none"
                           />
-                          {getInteriorDesignHandles({ ...design, ...rotatedOutlineBounds }).map(handle => (
+                          {getInteriorDesignHandles(design).map(handle => (
                             <rect
                               key={handle.id}
                               x={handle.x * scale - 5 / viewZoom}
@@ -13767,6 +14289,12 @@ export default function App() {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (activeInteriorShapeTool) return;
+                              }}
+                              onContextMenu={(e) => {
+                                if (!handle.id.startsWith('bend-')) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                removeInteriorBendPoint(design, Number(handle.id.replace('bend-', '')));
                               }}
                               style={{ cursor: handle.cursor }}
                             />
