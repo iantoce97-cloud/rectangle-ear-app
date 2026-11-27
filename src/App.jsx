@@ -4174,6 +4174,14 @@ export default function App() {
   // is unchanged either way, and re-entering point mode later is just flipping the flag back.
   const isPointEditedInteriorShape = (design) => design?.kind === 'line' || design?.kind === 'arc' || design?.kind === 'polygon' || (design?.kind === 'editableSvg' && design.pointEditMode !== false);
   const isInteriorGroup = (design) => design?.kind === 'group';
+  // Simple drawn shapes (the "Draw shapes" tool outputs) that can also take a bend line, on top of
+  // the editableSvg/patternAlongPath/group kinds that already supported it. Text and eraser are
+  // left out — text has its own specialized glyph-rendering path (plus the Bridges feature) and
+  // eraser is a subtractive mask, neither of which bending has an obviously sensible meaning for.
+  const BEND_SUPPORTED_SIMPLE_KINDS = new Set(['rect', 'ellipse', 'polygon', 'line', 'arc']);
+  const canInteriorDesignHaveBendLine = (design) => (
+    isInteriorGroup(design) || design?.kind === 'patternAlongPath' || design?.kind === 'editableSvg' || BEND_SUPPORTED_SIMPLE_KINDS.has(design?.kind)
+  );
   const flattenInteriorDesigns = (designs, parentMatrix = null) => (
     designs.flatMap(design => {
       const inheritedDesign = parentMatrix ? { ...design, __parentMatrix: parentMatrix } : design;
@@ -4531,10 +4539,16 @@ export default function App() {
       ));
     }
 
-    // Bend-line control points (left/mid/right) are additive: shown for a group or patternAlongPath
-    // whenever it has a bend line, and for an editableSvg only while OUT of corner point-edit mode
-    // (matching the "flat while editing corners, bent otherwise" convention the bend already follows).
-    if (design?.bendPoints && (isInteriorGroup(design) || design?.kind === 'patternAlongPath' || (design?.kind === 'editableSvg' && design.pointEditMode === false))) {
+    // Bend-line control points (left/mid/right, or more) are additive: shown for a group,
+    // patternAlongPath, or simple drawn shape whenever it has a bend line, and for an editableSvg
+    // only while OUT of corner point-edit mode (matching the "flat while editing corners, bent
+    // otherwise" convention the bend already follows).
+    if (design?.bendPoints && (
+      isInteriorGroup(design)
+      || design?.kind === 'patternAlongPath'
+      || BEND_SUPPORTED_SIMPLE_KINDS.has(design?.kind)
+      || (design?.kind === 'editableSvg' && design.pointEditMode === false)
+    )) {
       return design.bendPoints.map((point, index) => ({
         id: `bend-${index}`,
         x: point[0],
@@ -10111,7 +10125,9 @@ export default function App() {
       ? getContoursBoundingBox(getFlattenedGroupContours(design))
       : design.kind === 'patternAlongPath'
         ? getContoursBoundingBox(getFlattenedPatternContours(design))
-        : getContoursBoundingBox(design.contours || []);
+        : design.kind === 'editableSvg'
+          ? getContoursBoundingBox(design.contours || [])
+          : getContoursBoundingBox(getInteriorShapeRawContours(design).map(points => ({ points })));
     if (!bbox) return;
     updateInteriorDesign(design.id, { bendPoints: getDefaultBendPoints(bbox) });
   };
@@ -10202,64 +10218,113 @@ export default function App() {
     return contours;
   };
 
-  const computeInteriorShapeContoursUncached = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => {
+  // The shape's own raw point arrays, in absolute-but-unrotated local space (same convention
+  // editableSvg's design.contours already use) — i.e. before the bend warp and before the
+  // rotation/mirror transform, both of which are applied on top afterward.
+  const getInteriorShapeRawContours = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => {
     const bounds = getInteriorObjectBounds(design);
     const thickness = Math.max(0.5, n(design.thickness, 8));
-    const applyDesignTransform = (contours) => contours
-      .map(points => transformInteriorDesignPoints(design, points, bounds))
-      .filter(points => points.length >= 2);
 
     if (design.kind === 'rect') {
-      return applyDesignTransform([[
+      return [[
         [bounds.x, bounds.y],
         [bounds.x + bounds.width, bounds.y],
         [bounds.x + bounds.width, bounds.y + bounds.height],
         [bounds.x, bounds.y + bounds.height]
-      ]]);
+      ]];
     }
 
     if (design.kind === 'ellipse') {
       const ellipseSegments = getAdaptiveCircleSegments(bounds.width / 2, bounds.height / 2, [1, 0, 0, 1, 0, 0], chordTarget);
-      return applyDesignTransform([Array.from({ length: ellipseSegments }, (_, index) => {
+      return [Array.from({ length: ellipseSegments }, (_, index) => {
         const angle = index * Math.PI * 2 / ellipseSegments;
         return [
           bounds.x + bounds.width / 2 + Math.cos(angle) * bounds.width / 2,
           bounds.y + bounds.height / 2 + Math.sin(angle) * bounds.height / 2
         ];
-      })]);
+      })];
     }
 
     if (design.kind === 'polygon') {
-      return applyDesignTransform([design.points || []]);
+      return [design.points || []];
     }
+
+    if (design.kind === 'line') {
+      if (design.borderPattern === 'meander') return buildMeanderPatternContours(design);
+      return offsetOpenStrokeContours(
+        [[n(design.x1, 0), n(design.y1, 0)], [n(design.x2, 0), n(design.y2, 0)]],
+        thickness,
+        'butt'
+      );
+    }
+
+    if (design.kind === 'arc') {
+      if (design.borderPattern === 'meander') return buildMeanderPatternContours(design);
+      return [getInteriorArcBandPoints(design, 96, chordTarget)];
+    }
+
+    if (design.kind === 'eraser') {
+      return offsetOpenStrokeContours(design.points || [], thickness, 'round');
+    }
+
+    if (design.kind === 'text') {
+      return flattenInteriorTextPath(design, chordTarget);
+    }
+
+    return [];
+  };
+
+  // A coarse contour (a rect's 4 corners, a line's thin offset band) only has points exactly at its
+  // corners — bending that as-is would just displace the corners and draw straight edges between
+  // them, missing the curve's shape entirely in between. Splitting every edge down to a max chord
+  // length first gives the bend warp enough points along the span to actually trace the curve.
+  const subdivideClosedContourForBend = (points, maxSegmentLength = PREVIEW_CURVE_CHORD_MM) => {
+    if (points.length < 2) return points;
+    const result = [];
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      result.push(a);
+      const segLength = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const steps = Math.max(1, Math.ceil(segLength / maxSegmentLength));
+      for (let step = 1; step < steps; step++) {
+        const t = step / steps;
+        result.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      }
+    }
+    return result;
+  };
+
+  // Warps a simple drawn shape's raw contours along its own bend line, the same "position along
+  // width -> position along curve" technique group/editableSvg bending already uses — just derived
+  // straight from this shape's own point arrays instead of a stored contours field.
+  const applyBendToRawContours = (design, rawContourPointsList) => {
+    if (!design.bendPoints) return rawContourPointsList;
+    const subdivided = rawContourPointsList.map(points => subdivideClosedContourForBend(points));
+    const allPoints = subdivided.flat();
+    if (!allPoints.length) return rawContourPointsList;
+    const xs = allPoints.map(point => point[0]);
+    const ys = allPoints.map(point => point[1]);
+    const bbox = { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) };
+    const baselineY = (bbox.minY + bbox.maxY) / 2;
+    return subdivided.map(points => bendPointsAlongCurve(points, design.bendPoints, bbox, baselineY));
+  };
+
+  const getBentInteriorShapeRawContours = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => (
+    applyBendToRawContours(design, getInteriorShapeRawContours(design, chordTarget))
+  );
+
+  const computeInteriorShapeContoursUncached = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => {
+    const bounds = getInteriorObjectBounds(design);
+    const applyDesignTransform = (contours) => contours
+      .map(points => transformInteriorDesignPoints(design, points, bounds))
+      .filter(points => points.length >= 2);
 
     if (design.kind === 'editableSvg') {
       return applyDesignTransform(getBentContours(design).filter(contour => contour.closed).map(contour => contour.points));
     }
 
-    if (design.kind === 'line') {
-      if (design.borderPattern === 'meander') return applyDesignTransform(buildMeanderPatternContours(design));
-      return applyDesignTransform(offsetOpenStrokeContours(
-        [[n(design.x1, 0), n(design.y1, 0)], [n(design.x2, 0), n(design.y2, 0)]],
-        thickness,
-        'butt'
-      ));
-    }
-
-    if (design.kind === 'arc') {
-      if (design.borderPattern === 'meander') return applyDesignTransform(buildMeanderPatternContours(design));
-      return applyDesignTransform([getInteriorArcBandPoints(design, 96, chordTarget)]);
-    }
-
-    if (design.kind === 'eraser') {
-      return applyDesignTransform(offsetOpenStrokeContours(design.points || [], thickness, 'round'));
-    }
-
-    if (design.kind === 'text') {
-      return applyDesignTransform(flattenInteriorTextPath(design, chordTarget));
-    }
-
-    return [];
+    return applyDesignTransform(getBentInteriorShapeRawContours(design, chordTarget));
   };
 
   // Like flattenInteriorDesigns, but a group with a bend line is kept as one leaf instead of
@@ -12540,6 +12605,11 @@ export default function App() {
       );
     }
 
+    if (design.bendPoints && BEND_SUPPORTED_SIMPLE_KINDS.has(design.kind)) {
+      const bentPathD = buildInteriorContoursPathD(getBentInteriorShapeRawContours(design).map(points => ({ points, closed: true })));
+      return <g clipPath={commonClipPath}><path d={bentPathD} fill={shapeFill} fillRule="nonzero" transform={objectTransform || undefined} {...eventProps} style={cursorStyle} /></g>;
+    }
+
     if (design.kind === 'rect') {
       return <g clipPath={commonClipPath}><rect x={x * scale} y={y * scale} width={itemWidth * scale} height={itemHeight * scale} fill={shapeFill} transform={objectTransform || undefined} {...eventProps} style={cursorStyle} /></g>;
     }
@@ -13382,7 +13452,7 @@ export default function App() {
                   </button>
                 )}
 
-                {(selectedInteriorDesign.kind === 'editableSvg' || selectedInteriorDesign.kind === 'patternAlongPath' || isInteriorGroup(selectedInteriorDesign)) && (
+                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && (
                   <button
                     type="button"
                     onClick={() => toggleInteriorBendLine(selectedInteriorDesign)}
@@ -13399,7 +13469,7 @@ export default function App() {
                   </button>
                 )}
 
-                {(selectedInteriorDesign.kind === 'editableSvg' || selectedInteriorDesign.kind === 'patternAlongPath' || isInteriorGroup(selectedInteriorDesign)) && selectedInteriorDesign.bendPoints && (
+                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && selectedInteriorDesign.bendPoints && (
                   <button
                     type="button"
                     onClick={() => addInteriorBendPoint(selectedInteriorDesign)}
@@ -14147,7 +14217,21 @@ export default function App() {
                         </g>
                       )}
 
-                      {design.kind === 'rect' && (
+                      {design.bendPoints && BEND_SUPPORTED_SIMPLE_KINDS.has(design.kind) && design.borderPattern !== 'meander' && (
+                        <g clipPath={commonClipPath}>
+                          <path
+                            d={buildInteriorContoursPathD(getBentInteriorShapeRawContours(design).map(points => ({ points, closed: true })))}
+                            fill={shapeFill}
+                            fillRule="nonzero"
+                            transform={objectTransform || undefined}
+                            onMouseDown={(e) => startInteriorDesignDrag(e, design, 'move')}
+                            onClick={(e) => selectInteriorDesignFromCanvas(e, design.id)}
+                            style={{ cursor: interiorDrag?.id === design.id && interiorDrag.mode === 'move' ? 'grabbing' : 'move' }}
+                          />
+                        </g>
+                      )}
+
+                      {design.kind === 'rect' && !design.bendPoints && (
                         <g clipPath={commonClipPath}>
                           <rect
                             x={x * scale}
@@ -14163,7 +14247,7 @@ export default function App() {
                         </g>
                       )}
 
-                      {design.kind === 'ellipse' && (
+                      {design.kind === 'ellipse' && !design.bendPoints && (
                         <g clipPath={commonClipPath}>
                           <ellipse
                             cx={(x + itemWidth / 2) * scale}
@@ -14179,7 +14263,7 @@ export default function App() {
                         </g>
                       )}
 
-                      {design.kind === 'polygon' && (
+                      {design.kind === 'polygon' && !design.bendPoints && (
                         <g clipPath={commonClipPath}>
                           <polygon
                             points={polygonPoints(design.points || [])}
@@ -14196,7 +14280,7 @@ export default function App() {
                         renderInteriorDesignBody(design, design)
                       )}
 
-                      {design.kind === 'line' && design.borderPattern !== 'meander' && (
+                      {design.kind === 'line' && design.borderPattern !== 'meander' && !design.bendPoints && (
                         <g clipPath={commonClipPath}>
                           <line
                             x1={n(design.x1, 0) * scale}
@@ -14214,7 +14298,7 @@ export default function App() {
                         </g>
                       )}
 
-                      {design.kind === 'arc' && design.borderPattern !== 'meander' && (
+                      {design.kind === 'arc' && design.borderPattern !== 'meander' && !design.bendPoints && (
                         <g clipPath={commonClipPath}>
                           <polygon
                             points={polygonPoints(arcBandPoints)}
