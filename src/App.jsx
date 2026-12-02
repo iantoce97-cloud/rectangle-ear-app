@@ -33,8 +33,23 @@ import {
   FlipHorizontal,
   FlipVertical,
   ZoomIn,
-  ZoomOut
+  ZoomOut,
+  ChevronRight
 } from 'lucide-react';
+
+// Bent editable-SVG contours, keyed by the flat contours array they were computed from.
+const bentContoursCache = new WeakMap();
+// Presentation drawing caches, keyed by a panel's (immutable) polygon arrays.
+const presentationPolygonsPathCache = new WeakMap();
+const presentationOuterRingsCache = new WeakMap();
+// "Clip to area" shapes (area minus its margin), keyed by the area's stored paths array.
+const clipAreaPathsCache = new WeakMap();
+// Shape outlines keyed by the (immutable) item object, per chord size, for a cheap repeat lookup.
+const interiorShapeContoursObjectCache = new WeakMap();
+// Line-thickened shapes keyed by the (immutable) item object itself, for a cheap repeat lookup.
+const interiorLineThickenObjectCache = new WeakMap();
+// "Follow top curve" centre lines, keyed by frame curve + design span/depth.
+const followTopCurveCache = new Map();
 
 const projectSvgLibraryModules = import.meta.glob('./assets/svg-library/**/*.svg', {
   query: '?raw',
@@ -98,6 +113,53 @@ const openLinkedSvgLibraryDb = () => new Promise((resolve, reject) => {
   request.onsuccess = () => resolve(request.result);
   request.onerror = () => reject(request.error);
 });
+
+// General app data that can be large (saved boards): kept in IndexedDB, whose quota is a share of
+// the disk, instead of localStorage's ~5 MB per site — a few boards full of SVG artwork used to
+// overflow localStorage, and the browser then silently refused to save them.
+const APP_DATA_DB_NAME = 'rectangle-ear-app-data';
+const APP_DATA_STORE_NAME = 'kv';
+const SAVED_BOARDS_STORAGE_KEY = 'rectangle-ear-saved-interior-boards';
+const PRESENTATION_ITEMS_STORAGE_KEY = 'rectangle-ear-presentation-items';
+
+const openAppDataDb = () => new Promise((resolve, reject) => {
+  const request = indexedDB.open(APP_DATA_DB_NAME, 1);
+  request.onupgradeneeded = () => {
+    if (!request.result.objectStoreNames.contains(APP_DATA_STORE_NAME)) {
+      request.result.createObjectStore(APP_DATA_STORE_NAME);
+    }
+  };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+
+const appDataGet = async (key) => {
+  const db = await openAppDataDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = db.transaction(APP_DATA_STORE_NAME, 'readonly').objectStore(APP_DATA_STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+};
+
+const appDataSet = async (key, value) => {
+  const db = await openAppDataDb();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(APP_DATA_STORE_NAME, 'readwrite');
+      tx.objectStore(APP_DATA_STORE_NAME).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Storage write aborted'));
+    });
+  } finally {
+    db.close();
+  }
+};
 
 const saveLinkedSvgLibraryHandle = async (handle) => {
   const db = await openLinkedSvgLibraryDb();
@@ -206,9 +268,17 @@ function Section({ title, defaultOpen = false, alwaysOpen = false, enabled, onTo
     ? { onClick: (e) => { e.preventDefault(); onOpenChange(!open); } }
     : {};
 
+  // The summary is a flex row with its own chevron instead of the native ::marker — a native
+  // marker gets pushed onto its own line whenever the title row is block-level (the toggle variant).
   return (
     <details className="rounded-lg bg-slate-50 border px-3 py-2" open={controlled ? open : defaultOpen}>
-      <summary className="cursor-pointer select-none text-sm font-medium text-slate-700" {...summaryProps}>{titleRow}</summary>
+      <summary
+        className="flex cursor-pointer select-none list-none items-center gap-1.5 text-sm font-medium text-slate-700 [&::-webkit-details-marker]:hidden"
+        {...summaryProps}
+      >
+        <ChevronRight size={14} className="section-chevron shrink-0 text-slate-400 transition-transform" />
+        <span className="min-w-0 flex-1">{titleRow}</span>
+      </summary>
       <div className="mt-2 space-y-3">{children}</div>
     </details>
   );
@@ -234,6 +304,32 @@ function WorkspaceTabs({ workspaceMode, onSwitch }) {
           {label}
         </button>
       ))}
+    </div>
+  );
+}
+
+// The selection toolbar row under the Interior/Presentation headers. It is always rendered at a
+// fixed height — whether or not anything is selected, and whether or not its controls overflow
+// (room for a thin scrollbar is reserved below the row) — so selecting something on mousedown
+// never shifts the canvas under the cursor or crowds the mode tabs out of the header.
+function ContextBar({ children, hint }) {
+  // A plain mouse wheel only scrolls vertically; map it onto the row's horizontal overflow.
+  const handleWheel = (e) => {
+    const el = e.currentTarget;
+    if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    el.scrollLeft += e.deltaY;
+  };
+
+  return (
+    <div
+      className="shrink-0 h-[58px] overflow-x-auto overflow-y-hidden border-b border-slate-200 bg-slate-50/70 px-4 [scrollbar-width:thin]"
+      onWheel={handleWheel}
+    >
+      {children ? (
+        <div className="flex h-[46px] min-w-max items-center gap-2">{children}</div>
+      ) : (
+        <p className="flex h-[46px] items-center text-xs text-slate-400">{hint}</p>
+      )}
     </div>
   );
 }
@@ -374,6 +470,23 @@ export default function App() {
   const [selectedInteriorDesignIds, setSelectedInteriorDesignIds] = useState([]);
   const [excludedPatternSlotIds, setExcludedPatternSlotIds] = useState([]);
   const [interiorDrag, setInteriorDrag] = useState(null);
+  // "Lock proportions" is one sticky setting for every interior item (remembered across reloads),
+  // not a per-item flag that resets whenever something new is inserted or selected.
+  const [interiorAspectLocked, setInteriorAspectLocked] = useState(() => {
+    try { return localStorage.getItem('interiorAspectLocked') === 'true'; } catch { return false; }
+  });
+  // "Clip to area" pick mode: { ids, islands, hovered } while the user is choosing an island.
+  const [interiorAreaPick, setInteriorAreaPick] = useState(null);
+  // Cut tool: { designId, points: [[x, y], ...], dragIndex } while a cut line is being placed.
+  const [interiorCut, setInteriorCut] = useState(null);
+  // Line-thickened shapes per item id: { key, result } (see getInteriorLineThickenRegion).
+  const interiorLineThickenCacheRef = useRef(new Map());
+  // ...and those shapes after clipping: { region, clipPolygons, result }.
+  const interiorLineThickenClipCacheRef = useRef(new Map());
+  // Clip shapes per item id: { deps, result } (see getInteriorClipPolygonsForDesign).
+  const interiorClipPolygonsCacheRef = useRef(new Map());
+  // Ratio captured when typing into W/H starts, so each keystroke scales from the same proportions.
+  const interiorTypedLockRatioRef = useRef(null);
   const [interiorSelectionBox, setInteriorSelectionBox] = useState(null);
   const [isInteriorPointerOnBody, setIsInteriorPointerOnBody] = useState(false);
   const [isInteriorPointerOnWhiteSurface, setIsInteriorPointerOnWhiteSurface] = useState(false);
@@ -401,15 +514,21 @@ export default function App() {
   const [linkedSvgLibraryFolders, setLinkedSvgLibraryFolders] = useState([]);
   const [linkedSvgLibraryError, setLinkedSvgLibraryError] = useState('');
   const [linkedSvgLibraryBusy, setLinkedSvgLibraryBusy] = useState(false);
+  // Starts from any boards still in localStorage (the old location); the IndexedDB copy is merged
+  // in once it has loaded (see the saved-boards effects), after which boards are only stored there.
   const [savedInteriorBoards, setSavedInteriorBoards] = useState(() => {
     if (typeof localStorage === 'undefined') return [];
     try {
-      const saved = JSON.parse(localStorage.getItem('rectangle-ear-saved-interior-boards') || '[]');
+      const saved = JSON.parse(localStorage.getItem(SAVED_BOARDS_STORAGE_KEY) || '[]');
       return Array.isArray(saved) ? saved : [];
     } catch {
       return [];
     }
   });
+  const [savedBoardsStoreReady, setSavedBoardsStoreReady] = useState(false);
+  // True while the Presentation PDF is being built.
+  const [presentationPdfBusy, setPresentationPdfBusy] = useState(false);
+  const [savedBoardsSaveError, setSavedBoardsSaveError] = useState('');
   const [showInteriorBoardsMenu, setShowInteriorBoardsMenu] = useState(false);
   const [pendingBoardImportId, setPendingBoardImportId] = useState(null);
   const [patternEnabled, setPatternEnabled] = useState(false);
@@ -452,15 +571,18 @@ export default function App() {
   const [alignedSlotRowSpacing, setAlignedSlotRowSpacing] = useState(80);
   const [alignedSlotStaggerBreaks, setAlignedSlotStaggerBreaks] = useState(false);
   const [alignedSlotRowOffsetInput, setAlignedSlotRowOffsetInput] = useState(0);
+  // Starts from the old localStorage copy if any; the IndexedDB copy replaces it once loaded.
   const [presentationItems, setPresentationItems] = useState(() => {
     if (typeof localStorage === 'undefined') return [];
     try {
-      const saved = JSON.parse(localStorage.getItem('rectangle-ear-presentation-items') || '[]');
+      const saved = JSON.parse(localStorage.getItem(PRESENTATION_ITEMS_STORAGE_KEY) || '[]');
       return Array.isArray(saved) ? saved : [];
     } catch {
       return [];
     }
   });
+  const [presentationStoreReady, setPresentationStoreReady] = useState(false);
+  const [presentationSaveError, setPresentationSaveError] = useState('');
   const [selectedPresentationItemId, setSelectedPresentationItemId] = useState(null);
   const [selectedPresentationItemIds, setSelectedPresentationItemIds] = useState([]);
   const [presentationZoom, setPresentationZoom] = useState(1);
@@ -507,6 +629,7 @@ export default function App() {
   const interiorMousePointRef = useRef(null);
   const interiorSelectionJustFinishedRef = useRef(false);
   const interiorSuppressNextObjectClickRef = useRef(false);
+  const interiorCutRegionRef = useRef(null);
   const interiorSvgLibraryDragRef = useRef(false);
   const interiorSvgLibraryDragItemRef = useRef(null);
   const interiorBoardDragItemRef = useRef(null);
@@ -674,17 +797,9 @@ export default function App() {
     const dx = pastePoint ? pastePoint.x - (copiedBounds.x + copiedBounds.width / 2) : offset;
     const dy = pastePoint ? pastePoint.y - (copiedBounds.y + copiedBounds.height / 2) : offset;
     const nextDesigns = copiedItems.map(copiedItem => ({
-      ...copiedItem,
+      ...shiftInteriorDesignTree(copiedItem, dx, dy),
       id: crypto.randomUUID(),
-      name: `${copiedItem.name || 'Design'} copy`,
-      x: copiedItem.x !== undefined ? n(copiedItem.x, 0) + dx : copiedItem.x,
-      y: copiedItem.y !== undefined ? n(copiedItem.y, 0) + dy : copiedItem.y,
-      x1: copiedItem.x1 !== undefined ? n(copiedItem.x1, 0) + dx : copiedItem.x1,
-      y1: copiedItem.y1 !== undefined ? n(copiedItem.y1, 0) + dy : copiedItem.y1,
-      x2: copiedItem.x2 !== undefined ? n(copiedItem.x2, 0) + dx : copiedItem.x2,
-      y2: copiedItem.y2 !== undefined ? n(copiedItem.y2, 0) + dy : copiedItem.y2,
-      x3: copiedItem.x3 !== undefined ? n(copiedItem.x3, 0) + dx : copiedItem.x3,
-      y3: copiedItem.y3 !== undefined ? n(copiedItem.y3, 0) + dy : copiedItem.y3
+      name: `${copiedItem.name || 'Design'} copy`
     }));
 
     applyInteriorDesigns(prev => [...prev, ...nextDesigns], { selectedId: nextDesigns[nextDesigns.length - 1].id });
@@ -1038,15 +1153,45 @@ export default function App() {
     interiorDesignsRef.current = interiorDesigns;
   }, [interiorDesigns]);
 
+  // Saved boards live in IndexedDB. On start, merge what's there with anything still in the old
+  // localStorage location (by id, so nothing from either side is dropped).
   useEffect(() => {
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.setItem('rectangle-ear-saved-interior-boards', JSON.stringify(savedInteriorBoards));
-      } catch {
-        // Avoid crashing when browser storage is full.
-      }
-    }
-  }, [savedInteriorBoards]);
+    let cancelled = false;
+    appDataGet(SAVED_BOARDS_STORAGE_KEY)
+      .then(stored => {
+        if (cancelled) return;
+        if (Array.isArray(stored) && stored.length) {
+          setSavedInteriorBoards(current => {
+            const known = new Set(stored.map(board => board.id));
+            return [...stored, ...current.filter(board => !known.has(board.id))];
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setSavedBoardsStoreReady(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Write every change (only once the stored copy has been read, so it's never overwritten by a
+  // partial list). Once IndexedDB has them, the old localStorage copy is dropped to free that space
+  // for the live canvas and presentation. A failed save is shown, never silently ignored.
+  useEffect(() => {
+    if (!savedBoardsStoreReady) return;
+    let cancelled = false;
+    appDataSet(SAVED_BOARDS_STORAGE_KEY, savedInteriorBoards)
+      .then(() => {
+        if (cancelled) return;
+        setSavedBoardsSaveError('');
+        try { localStorage.removeItem(SAVED_BOARDS_STORAGE_KEY); } catch { /* nothing to free */ }
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setSavedBoardsSaveError(`Saved boards could not be stored on this computer (${error?.name || 'storage error'}). Export them as DXF before closing the app.`);
+      });
+    return () => { cancelled = true; };
+  }, [savedInteriorBoards, savedBoardsStoreReady]);
 
   useEffect(() => {
     if (typeof localStorage !== 'undefined') {
@@ -1068,16 +1213,38 @@ export default function App() {
     }
   }, [patternLocked, lockedPatternContours]);
 
+  // Presentation items (often 1 MB+ of panel geometry) are stored in IndexedDB like saved boards:
+  // localStorage's ~5 MB per site overflowed and silently dropped them. Read the stored copy once
+  // on start (it wins over the old localStorage copy), then save after changes settle — not on
+  // every mouse move of a drag, which serialized the whole presentation each time.
+  useEffect(() => {
+    let cancelled = false;
+    appDataGet(PRESENTATION_ITEMS_STORAGE_KEY)
+      .then(stored => {
+        if (!cancelled && Array.isArray(stored) && stored.length) setPresentationItems(stored);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setPresentationStoreReady(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
   useEffect(() => {
     presentationItemsRef.current = presentationItems;
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.setItem('rectangle-ear-presentation-items', JSON.stringify(presentationItems.map(sanitizePresentationItemForStorage)));
-      } catch {
-        // Avoid crashing when browser storage is full.
-      }
-    }
-  }, [presentationItems]);
+    if (!presentationStoreReady) return undefined;
+    const timer = setTimeout(() => {
+      appDataSet(PRESENTATION_ITEMS_STORAGE_KEY, presentationItems.map(sanitizePresentationItemForStorage))
+        .then(() => {
+          setPresentationSaveError('');
+          try { localStorage.removeItem(PRESENTATION_ITEMS_STORAGE_KEY); } catch { /* nothing to free */ }
+        })
+        .catch((error) => {
+          setPresentationSaveError(`The presentation could not be stored on this computer (${error?.name || 'storage error'}). Export it before closing the app.`);
+        });
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [presentationItems, presentationStoreReady]);
 
   useEffect(() => {
     if (typeof localStorage !== 'undefined') {
@@ -1310,7 +1477,7 @@ export default function App() {
         return;
       }
 
-      if (!isTextEditingTarget(e.target) && e.key.toLowerCase() === 'm') {
+      if (!isTextEditingTarget(e.target) && e.key.toLowerCase() === 'm' && workspaceMode !== 'presentation') {
         if (workspaceMode === 'interior') {
           setActiveInteriorShapeTool(null);
           setInteriorShapeDraft(null);
@@ -1328,7 +1495,9 @@ export default function App() {
         });
       }
 
-      if (!isTextEditingTarget(e.target) && e.key.toLowerCase() === 'a') {
+      // Angle only exists in Frame mode; in Interior it would silently make every design ignore
+      // clicks (they get pointerEvents="none" while it's active) with no visible tool to turn off.
+      if (!isTextEditingTarget(e.target) && e.key.toLowerCase() === 'a' && workspaceMode === 'frame') {
         setActiveTool(prev => {
           setMeasurePoints([]);
           setHoverSnap(null);
@@ -1344,6 +1513,7 @@ export default function App() {
         setPresentationDrag(null);
         setPendingPatternPathSourceId(null);
         setHoveredPatternPathEdge(null);
+        setInteriorAreaPick(null);
       }
 
       if (!isTextEditingTarget(e.target) && (e.key === 'Delete' || e.key === 'Backspace')) {
@@ -2110,10 +2280,16 @@ export default function App() {
 
   const getArcSAtX = (arc, x) => {
     const samples = 256;
-    let bestS = 0;
-    let bestDistance = Infinity;
     let previous = arc.pointAt(0, 0);
     let previousS = 0;
+    // The ends count too: the arc's first point lands on x only up to float rounding (e.g. x is
+    // 10.000000000000025 for a wall at 10), which the crossing test below misses — it then fell
+    // back to the first sample, ~arcLength/256 in, and leaned the clean panel's side walls.
+    const end = arc.pointAt(arc.arcLength, 0);
+    if (Math.abs(previous[0] - x) < 0.0001) return 0;
+    if (Math.abs(end[0] - x) < 0.0001) return arc.arcLength;
+    let bestS = 0;
+    let bestDistance = Math.abs(previous[0] - x);
 
     for (let i = 1; i <= samples; i++) {
       const s = arc.arcLength * (i / samples);
@@ -2673,10 +2849,17 @@ export default function App() {
   // cost during an active drag, even though nothing about the frame/margin actually changes while
   // just moving an interior shape around — freeze it to the last value while a drag is in
   // progress, and let it resume live the instant the drag ends (mouseup).
-  const interiorMarginBoundarySets = interiorDrag && interiorMarginBoundarySetsCacheRef.current
-    ? interiorMarginBoundarySetsCacheRef.current
-    : getInteriorMarginBoundarySetsForDistance(interiorMargin);
-  interiorMarginBoundarySetsCacheRef.current = interiorMarginBoundarySets;
+  // Also reused between renders while the frame and margin are unchanged: keeping the SAME array
+  // lets every per-item clip cache (getInteriorClipPolygonsForDesign) stay valid too.
+  const interiorMarginBoundarySets = (() => {
+    const cached = interiorMarginBoundarySetsCacheRef.current;
+    if (interiorDrag && cached) return cached.sets;
+    const key = `${interiorMargin}|${JSON.stringify(getCleanMainBodyPanelVertexSets())}|${shearOffset}`;
+    if (cached && cached.key === key) return cached.sets;
+    const sets = getInteriorMarginBoundarySetsForDistance(interiorMargin);
+    interiorMarginBoundarySetsCacheRef.current = { key, sets };
+    return sets;
+  })();
 
   const getActivePatternCleanPanelVertexSets = () => getCleanMainBodyPanelVertexSets();
 
@@ -3378,6 +3561,30 @@ export default function App() {
     };
   }, [workspaceMode, selectedInteriorDesignId]);
 
+  // Cut tool: Enter cuts, Esc cancels. Captured before the other shortcuts so e.g. Delete can't
+  // remove the SVG mid-cut and Enter can't re-press the toolbar button that has focus.
+  useEffect(() => {
+    if (!interiorCut) return undefined;
+    if (workspaceMode !== 'interior' || selectedInteriorDesignId !== interiorCut.designId || selectedInteriorDesignIds.length > 1) {
+      setInteriorCut(null);
+      return undefined;
+    }
+    const handleCutKeyDown = (e) => {
+      if (isTextEditingTarget(e.target) || !['Enter', 'Escape', 'Delete', 'Backspace'].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Enter') applyInteriorCut();
+      if (e.key === 'Escape') setInteriorCut(null);
+    };
+    const handleCutMouseUp = () => setInteriorCut(prev => (prev && prev.dragIndex !== null ? { ...prev, dragIndex: null } : prev));
+    window.addEventListener('keydown', handleCutKeyDown, true);
+    window.addEventListener('mouseup', handleCutMouseUp);
+    return () => {
+      window.removeEventListener('keydown', handleCutKeyDown, true);
+      window.removeEventListener('mouseup', handleCutMouseUp);
+    };
+  });
+
   const handleViewportMouseDown = (e) => {
     if (e.button !== 1) return;
 
@@ -3674,7 +3881,7 @@ export default function App() {
     });
 
     interiorDesigns.forEach(design => {
-      const bounds = getInteriorObjectBounds(design);
+      const bounds = getInteriorObjectDisplayBounds(design);
       [
         [bounds.x, bounds.y],
         [bounds.x + bounds.width, bounds.y],
@@ -3721,6 +3928,56 @@ export default function App() {
     return [a[0] + dx * t, a[1] + dy * t];
   };
 
+  // Midpoints of every ear's outer edge, in interior (world) coordinates. Found geometrically: the
+  // outline vertices that stick out of the clean panel body are an ear's outer edge (two points for
+  // a straight ear, an arc run for ears on an arched top), so this follows splits, the bottom panel,
+  // arched tops, angled panels and manually added/deleted ears without re-deriving their layout.
+  const getInteriorEarSnapTargets = () => {
+    if (importedFrameOutline) return [];
+    const depths = [topEarDepth, rightEarDepth, bottomEarDepth, leftEarDepth, hasPanelSplit ? splitEarDepth : 0].filter(depth => depth > 0);
+    if (!depths.length) return [];
+    const tolerance = Math.min(0.5, Math.min(...depths) * 0.4);
+    const bodies = getCleanMainBodyPanelVertexSets().map(transformPoints);
+    const distanceToBoundary = (point, polygon) => polygon.reduce((best, a, index) => {
+      const near = nearestPointOnSegment(point, a, polygon[(index + 1) % polygon.length]);
+      return Math.min(best, Math.hypot(near[0] - point[0], near[1] - point[1]));
+    }, Infinity);
+    const isOuter = (point) => !bodies.some(body => pointInPolygon(point, body) || distanceToBoundary(point, body) <= tolerance);
+    const targets = [];
+
+    getPanelVertexSets().map(transformPoints).forEach(outline => {
+      const outer = outline.map(isOuter);
+      const count = outline.length;
+      const firstInner = outer.indexOf(false);
+      if (firstInner < 0) return;
+      // Walk once around the outline starting from a body vertex, collecting runs of outer vertices.
+      let run = [];
+      const flush = () => {
+        if (run.length >= 2) {
+          const lengths = run.slice(1).map((point, index) => Math.hypot(point[0] - run[index][0], point[1] - run[index][1]));
+          let remaining = lengths.reduce((sum, length) => sum + length, 0) / 2;
+          for (let i = 0; i < lengths.length; i++) {
+            if (remaining <= lengths[i] || i === lengths.length - 1) {
+              const t = lengths[i] > 0 ? clamp(remaining / lengths[i], 0, 1) : 0;
+              targets.push([run[i][0] + (run[i + 1][0] - run[i][0]) * t, run[i][1] + (run[i + 1][1] - run[i][1]) * t]);
+              break;
+            }
+            remaining -= lengths[i];
+          }
+        }
+        run = [];
+      };
+      for (let step = 1; step <= count; step++) {
+        const index = (firstInner + step) % count;
+        if (outer[index]) run.push(outline[index]);
+        else flush();
+      }
+      flush();
+    });
+
+    return targets;
+  };
+
   const getInteriorDrawingSnapCandidates = () => {
     const candidates = [];
     const addPoint = (point) => {
@@ -3733,8 +3990,18 @@ export default function App() {
       candidates.push({ type: 'segment', a, b });
     };
 
-    flattenInteriorDesigns(interiorDesignsRef.current).forEach(design => {
+    flattenInteriorDesignsForExport(interiorDesignsRef.current).forEach(design => {
       if (isImportedInteriorSvg(design) || design.kind === 'text' || design.kind === 'eraser') return;
+
+      // Snap to the edges of the bent shape as drawn, not the geometry it was bent from.
+      const bentContours = getBentInteriorDesignWorldContours(design);
+      if (bentContours) {
+        bentContours.forEach(({ points, closed }) => {
+          const segCount = closed === false ? points.length - 1 : points.length;
+          for (let i = 0; i < segCount; i++) addSegment(points[i], points[(i + 1) % points.length]);
+        });
+        return;
+      }
 
       if (design.kind === 'line') {
         const p1 = [n(design.x1, 0), n(design.y1, 0)];
@@ -4181,6 +4448,7 @@ export default function App() {
   const BEND_SUPPORTED_SIMPLE_KINDS = new Set(['rect', 'ellipse', 'polygon', 'line', 'arc']);
   const canInteriorDesignHaveBendLine = (design) => (
     isInteriorGroup(design) || design?.kind === 'patternAlongPath' || design?.kind === 'editableSvg' || BEND_SUPPORTED_SIMPLE_KINDS.has(design?.kind)
+    || (Boolean(design) && isImportedInteriorSvg(design))
   );
   const flattenInteriorDesigns = (designs, parentMatrix = null) => (
     designs.flatMap(design => {
@@ -4205,7 +4473,7 @@ export default function App() {
         };
       }
 
-      return getInteriorSelectionBounds(design.children || []);
+      return getInteriorSelectionBaseBounds(design.children || []);
     }
 
     if (design.kind === 'line') {
@@ -4319,14 +4587,92 @@ export default function App() {
     };
   };
 
-  const getInteriorSelectionBounds = (designs) => {
-    const bounds = designs.map(getInteriorObjectBounds).filter(Boolean);
+  // The box of a design as it's actually drawn — for a bent design, the bent geometry rather than
+  // the shape the bend was applied to. Everything the user interacts with (selection box and
+  // handles, move/resize, X/Y/W/H, align, box-select, snapping) goes through this. Same unrotated
+  // frame as getInteriorObjectBounds, which stays the unbent base that geometry and the rotation
+  // pivot are built from — so a bend never feeds back into itself, and bending never moves the
+  // pivot an existing rotated design spins around.
+  const getInteriorObjectDisplayBounds = (design) => {
+    if (!design) return getInteriorObjectBounds(design);
+    if (isInteriorGroup(design) && !design.bendPoints) {
+      return design.clipBounds ? getInteriorObjectBounds(design) : getInteriorSelectionBounds(design.children || []);
+    }
+    if (!design.bendPoints) return getInteriorObjectBounds(design);
+
+    let contours = null;
+    if (isInteriorGroup(design)) {
+      contours = getBentGroupContours(design);
+    } else if (design.kind === 'patternAlongPath') {
+      // Bent patterns are bent after their own rotation; measuring them unrotated gives the box
+      // in the same frame as every other design (exact unless the pattern is also rotated).
+      contours = getBentPatternContours({ ...design, rotation: 0 });
+    } else if (design.kind === 'editableSvg') {
+      // Point-edit mode shows the flat points, so that's what the box should hug.
+      contours = design.pointEditMode === false ? getBentContours(design) : null;
+    } else if (BEND_SUPPORTED_SIMPLE_KINDS.has(design.kind)) {
+      contours = getBentInteriorShapeRawContours(design).map(points => ({ points }));
+    }
+
+    const bbox = contours ? getContoursBoundingBox(contours) : null;
+    if (!bbox) return getInteriorObjectBounds(design);
+    return {
+      x: bbox.minX,
+      y: bbox.minY,
+      width: Math.max(10, bbox.maxX - bbox.minX),
+      height: Math.max(10, bbox.maxY - bbox.minY)
+    };
+  };
+
+  // A bent design's outlines in world space, as drawn (bend, then rotation/mirror and any parent
+  // group), for hit-testing and snapping — or null if the design isn't bent.
+  const getBentInteriorDesignWorldContours = (design) => {
+    if (!design?.bendPoints) return null;
+    if (isInteriorGroup(design)) {
+      const bounds = getInteriorObjectBounds(design);
+      return getBentGroupContours(design).map(contour => ({
+        ...contour,
+        points: transformInteriorDesignPoints(design, contour.points, bounds)
+      }));
+    }
+    if (design.kind === 'patternAlongPath') return getBentPatternContours(design);
+    if (BEND_SUPPORTED_SIMPLE_KINDS.has(design.kind) || (design.kind === 'editableSvg' && design.pointEditMode === false)) {
+      return getInteriorShapeContours(design).map(points => ({ points, closed: true }));
+    }
+    return null;
+  };
+
+  const unionInteriorBounds = (bounds) => {
     if (!bounds.length) return { x: 0, y: 0, width: 10, height: 10 };
     const minX = Math.min(...bounds.map(item => item.x));
     const minY = Math.min(...bounds.map(item => item.y));
     const maxX = Math.max(...bounds.map(item => item.x + item.width));
     const maxY = Math.max(...bounds.map(item => item.y + item.height));
     return { x: minX, y: minY, width: Math.max(10, maxX - minX), height: Math.max(10, maxY - minY) };
+  };
+
+  // Union of the unbent base boxes — only for a group's own base box (its rotation pivot).
+  const getInteriorSelectionBaseBounds = (designs) => unionInteriorBounds(designs.map(getInteriorObjectBounds));
+
+  const getInteriorSelectionBounds = (designs) => unionInteriorBounds(designs.map(getInteriorObjectDisplayBounds));
+
+  // Moves a design rigidly by (dx, dy) — its geometry and bend line together. With `displayBounds`
+  // unchanged in size, applyInteriorObjectBounds reduces to an exact translation.
+  const translateInteriorDesign = (design, dx, dy, displayBounds = getInteriorObjectDisplayBounds(design)) => (
+    applyInteriorObjectBounds(design, {
+      x: displayBounds.x + dx,
+      y: displayBounds.y + dy,
+      width: displayBounds.width,
+      height: displayBounds.height
+    }, displayBounds)
+  );
+
+  // Proportions to keep while aspect-locked. A bent design keeps its visible proportions; the
+  // stored aspectRatio describes the shape before it was bent.
+  // Proportions to keep while locked: the item's current shape, as displayed (bent shapes included).
+  const getInteriorLockRatio = (design) => {
+    const bounds = getInteriorObjectDisplayBounds(design);
+    return bounds.width / Math.max(0.0001, bounds.height);
   };
 
   const getInteriorTransformCenter = (bounds) => [
@@ -4379,8 +4725,14 @@ export default function App() {
     return transforms.join(' ');
   };
 
-  const applyInteriorObjectBounds = (design, nextBounds) => {
-    const current = getInteriorObjectBounds(design);
+  // Maps a design onto `nextBounds`, which describes its *displayed* box (see
+  // getInteriorObjectDisplayBounds). The same scale+offset is applied to the design's own geometry
+  // and to its bend line, so a bent design is resized/moved as the shape you see: exactly for moves
+  // and proportional resizes, and approximately for a one-axis stretch (where the bend itself
+  // doesn't stretch quite linearly). `currentBounds` lets a drag pass the box it captured at its
+  // start instead of re-measuring bent geometry on every mousemove.
+  const applyInteriorObjectBounds = (design, nextBounds, currentBounds = getInteriorObjectDisplayBounds(design)) => {
+    const current = currentBounds;
     const next = {
       x: n(nextBounds.x, current.x),
       y: n(nextBounds.y, current.y),
@@ -4394,15 +4746,27 @@ export default function App() {
       next.x + (px - current.x) * scaleX,
       next.y + (py - current.y) * scaleY
     ];
+    const bendPointChanges = design.bendPoints
+      ? { bendPoints: design.bendPoints.map(point => transformPoint(point[0], point[1])) }
+      : {};
 
     if (isInteriorGroup(design)) {
+      const clipBounds = design.clipBounds;
+      const [clipX, clipY] = clipBounds ? transformPoint(n(clipBounds.x, 0), n(clipBounds.y, 0)) : [0, 0];
       return {
         ...design,
         ...next,
-        ...(design.clipBounds ? { clipBounds: next } : {}),
-        ...(design.bendPoints ? { bendPoints: design.bendPoints.map(point => transformPoint(point[0], point[1])) } : {}),
+        ...(clipBounds ? {
+          clipBounds: {
+            x: clipX,
+            y: clipY,
+            width: n(clipBounds.width, 10) * scaleX,
+            height: n(clipBounds.height, 10) * scaleY
+          }
+        } : {}),
+        ...bendPointChanges,
         children: (design.children || []).map(child => {
-          const childBounds = getInteriorObjectBounds(child);
+          const childBounds = getInteriorObjectDisplayBounds(child);
           return {
             ...child,
             ...applyInteriorObjectBounds(child, {
@@ -4410,7 +4774,7 @@ export default function App() {
               y: next.y + (childBounds.y - current.y) * scaleY,
               width: childBounds.width * scaleX,
               height: childBounds.height * scaleY
-            })
+            }, childBounds)
           };
         })
       };
@@ -4426,7 +4790,8 @@ export default function App() {
     if (design.kind === 'polygon') {
       return {
         ...next,
-        points: (design.points || []).map(point => transformPoint(point[0], point[1]))
+        points: (design.points || []).map(point => transformPoint(point[0], point[1])),
+        ...bendPointChanges
       };
     }
 
@@ -4453,29 +4818,38 @@ export default function App() {
       };
     }
 
-    if (!isPointEditedInteriorShape(design)) return next;
+    const base = getInteriorObjectBounds(design);
 
-    if (design.kind === 'line') {
-      const p1 = transformPoint(n(design.x1, current.x), n(design.y1, current.y));
-      const p2 = transformPoint(n(design.x2, current.x + current.width), n(design.y2, current.y));
-      return { ...next, x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1] };
+    // Box-defined shapes (rect, ellipse, text, imported SVG): their own x/y/width/height are the
+    // geometry, so map that box — which, unless the shape is bent, is the displayed box itself.
+    if (!isPointEditedInteriorShape(design)) {
+      const [baseX, baseY] = transformPoint(base.x, base.y);
+      return {
+        x: baseX,
+        y: baseY,
+        width: Math.max(10, base.width * scaleX),
+        height: Math.max(10, base.height * scaleY),
+        ...bendPointChanges
+      };
     }
 
-    const p1 = transformPoint(n(design.x1, current.x), n(design.y1, current.y + current.height));
-    const p2 = transformPoint(n(design.x2, current.x + current.width / 2), n(design.y2, current.y));
-    const p3 = transformPoint(n(design.x3, current.x + current.width), n(design.y3, current.y + current.height));
-    return { ...next, x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], x3: p3[0], y3: p3[1] };
+    if (design.kind === 'line') {
+      const p1 = transformPoint(n(design.x1, base.x), n(design.y1, base.y));
+      const p2 = transformPoint(n(design.x2, base.x + base.width), n(design.y2, base.y));
+      return { ...next, x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], ...bendPointChanges };
+    }
+
+    const p1 = transformPoint(n(design.x1, base.x), n(design.y1, base.y + base.height));
+    const p2 = transformPoint(n(design.x2, base.x + base.width / 2), n(design.y2, base.y));
+    const p3 = transformPoint(n(design.x3, base.x + base.width), n(design.y3, base.y + base.height));
+    return { ...next, x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], x3: p3[0], y3: p3[1], ...bendPointChanges };
   };
 
-  const getInteriorAspectRatio = (design) => (
-    getInteriorObjectBounds(design).width / getInteriorObjectBounds(design).height
-  );
-
-  const toggleInteriorAspectLock = (design) => {
-    const nextLocked = !design.aspectLocked;
-    updateInteriorDesign(design.id, {
-      aspectLocked: nextLocked,
-      aspectRatio: nextLocked ? getInteriorAspectRatio(design) : design.aspectRatio
+  const toggleInteriorAspectLock = () => {
+    setInteriorAspectLocked(prev => {
+      const next = !prev;
+      try { localStorage.setItem('interiorAspectLocked', String(next)); } catch { /* storage unavailable */ }
+      return next;
     });
   };
 
@@ -4485,8 +4859,10 @@ export default function App() {
 
   const getInteriorDesignHandles = (design) => {
     if (!design) return [];
-    if (isPointEditedInteriorShape(design)) return [];
-    const { x, y, width: itemWidth, height: itemHeight } = getInteriorObjectBounds(design);
+    // Lines/arcs/polygons are edited by their points — until they're bent, at which point the bent
+    // shape gets the same resize/rotate box as any other shape.
+    if (isPointEditedInteriorShape(design) && !(design.bendPoints && BEND_SUPPORTED_SIMPLE_KINDS.has(design.kind))) return [];
+    const { x, y, width: itemWidth, height: itemHeight } = getInteriorObjectDisplayBounds(design);
     const cx = x + itemWidth / 2;
     const cy = y + itemHeight / 2;
 
@@ -4504,6 +4880,25 @@ export default function App() {
   };
 
   const getInteriorPointHandles = (design) => {
+    // A bent design shows its bend-line control points instead of its own vertices, which sit on
+    // the geometry from before the bend rather than on the shape you see. editableSvg in point-edit
+    // mode is the exception: it deliberately shows (and draws) its flat points for editing.
+    if (design?.bendPoints && (
+      isInteriorGroup(design)
+      || design?.kind === 'patternAlongPath'
+      || BEND_SUPPORTED_SIMPLE_KINDS.has(design?.kind)
+      || (design?.kind === 'editableSvg' && design.pointEditMode === false)
+    )) {
+      // "Follow top" takes its curve from the frame, so it has no bend points to drag.
+      if (design.followTop) return [];
+      return design.bendPoints.map((point, index) => ({
+        id: `bend-${index}`,
+        x: point[0],
+        y: point[1],
+        cursor: 'move'
+      }));
+    }
+
     if (design?.kind === 'line') {
       return [
         { id: 'p1', x: n(design.x1, 0), y: n(design.y1, 0), cursor: 'move' },
@@ -4537,24 +4932,6 @@ export default function App() {
           cursor: 'move'
         }))
       ));
-    }
-
-    // Bend-line control points (left/mid/right, or more) are additive: shown for a group,
-    // patternAlongPath, or simple drawn shape whenever it has a bend line, and for an editableSvg
-    // only while OUT of corner point-edit mode (matching the "flat while editing corners, bent
-    // otherwise" convention the bend already follows).
-    if (design?.bendPoints && (
-      isInteriorGroup(design)
-      || design?.kind === 'patternAlongPath'
-      || BEND_SUPPORTED_SIMPLE_KINDS.has(design?.kind)
-      || (design?.kind === 'editableSvg' && design.pointEditMode === false)
-    )) {
-      return design.bendPoints.map((point, index) => ({
-        id: `bend-${index}`,
-        x: point[0],
-        y: point[1],
-        cursor: 'move'
-      }));
     }
 
     return [];
@@ -5251,10 +5628,32 @@ export default function App() {
     return cleanClipperPaths(solution).map(fromClipperPath);
   };
 
+  // Every item asks for its clip shape several times per redraw (clip definitions, drawing, line
+  // thickness, export), and the Clipper unions/intersections behind it are costly — so it's cached
+  // per item and only rebuilt when something it depends on changes: the clip source shape, the
+  // clip area (and its margin), the panel-margin switch or the panel margin shape itself.
   const getInteriorClipPolygonsForDesign = (design, options = {}) => {
     const sourceDesigns = options.sourceDesigns || interiorDesigns;
     const clipEnabled = options.clipEnabled ?? interiorClipEnabled;
     const marginBoundarySets = options.marginBoundarySets ?? interiorMarginBoundarySets;
+    if (!design?.clipSourceId && !design?.clipArea && !(clipEnabled && marginBoundarySets.length)) return [];
+    const source = design?.clipSourceId ? getInteriorDesignById(design.clipSourceId, sourceDesigns) : null;
+    const { __parentMatrix: _matrix, ...sourceWithoutMatrix } = source || {};
+    const deps = [
+      source ? JSON.stringify(sourceWithoutMatrix) + JSON.stringify(source.__parentMatrix || null) : '',
+      design?.clipArea,
+      design?.clipArea ? `${design.clipArea.margin}|${design.clipArea.marginEnabled}` : '',
+      clipEnabled && marginBoundarySets.length ? marginBoundarySets : null
+    ];
+    const cached = design?.id ? interiorClipPolygonsCacheRef.current.get(design.id) : null;
+    if (cached && cached.deps.length === deps.length && cached.deps.every((dep, index) => dep === deps[index])) return cached.result;
+    const result = computeInteriorClipPolygonsForDesign(design, { sourceDesigns, clipEnabled, marginBoundarySets });
+    if (design?.id) interiorClipPolygonsCacheRef.current.set(design.id, { deps, result });
+    return result;
+  };
+
+  const computeInteriorClipPolygonsForDesign = (design, options) => {
+    const { sourceDesigns, clipEnabled, marginBoundarySets } = options;
     const clipGroups = [];
     const clipSourceContours = getInteriorClipSourceContours(design, sourceDesigns);
     if (clipSourceContours.length) clipGroups.push(clipSourceContours);
@@ -5263,10 +5662,17 @@ export default function App() {
       clipGroups.push(marginBoundarySets);
     }
 
+    // "Clip to area": an island's outline plus its holes — read even-odd so the holes stay holes.
+    if (design?.clipArea?.paths?.length) {
+      clipGroups.push({ clipArea: design.clipArea });
+    }
+
     if (!clipGroups.length) return [];
 
     const unionedGroups = clipGroups
-      .map(group => unionClipperPaths(orientClipperPaths(group.map(toClipperPath))))
+      .map(group => (group.clipArea
+        ? getInteriorClipAreaPaths(group.clipArea)
+        : unionClipperPaths(orientClipperPaths(group.map(toClipperPath)))))
       .filter(group => group.length);
 
     if (!unionedGroups.length) return [];
@@ -5311,7 +5717,7 @@ export default function App() {
       exportable: clippedTargets.every(design => design.exportable !== false),
       warnings: clippedTargets.flatMap(design => design.warnings || []),
       aspectLocked: false,
-      clipBounds: getInteriorObjectBounds(clipSource),
+      clipBounds: getInteriorObjectDisplayBounds(clipSource),
       children: [
         { ...clipSource },
         ...clippedTargets.map(design => ({ ...design, clipSourceId: clipSource.id }))
@@ -5325,6 +5731,402 @@ export default function App() {
       next.splice(Math.max(0, firstIndex), 0, clippedGroup);
       return next;
     }, { history: true, selectedId: clippedGroup.id });
+  };
+
+  // ---- Clip to area: limit designs to one "island" of the panel ----
+  // An island is a connected region of one color completely surrounded by the other: e.g. one of the
+  // three black sections left when white lines divide the panel, or a white shape on the black.
+  const evenOddUnionClipperPaths = (paths) => {
+    const subject = cleanClipperPaths(paths);
+    if (!subject.length) return [];
+    const clipper = new ClipperLib.Clipper();
+    clipper.AddPaths(subject, ClipperLib.PolyType.ptSubject, true);
+    const solution = new ClipperLib.Paths();
+    clipper.Execute(ClipperLib.ClipType.ctUnion, solution, ClipperLib.PolyFillType.pftEvenOdd, ClipperLib.PolyFillType.pftEvenOdd);
+    return cleanClipperPaths(solution);
+  };
+
+  // Grows (delta > 0) or shrinks (delta < 0) a properly oriented outer/hole path set, in mm.
+  const offsetClipperPathsMm = (paths, deltaMm) => {
+    if (!paths.length) return [];
+    const offsetter = new ClipperLib.ClipperOffset(2, CLIPPER_ARC_TOLERANCE_MM * clipperScale);
+    offsetter.AddPaths(paths, ClipperLib.JoinType.jtMiter, ClipperLib.EndType.etClosedPolygon);
+    const solution = new ClipperLib.Paths();
+    offsetter.Execute(solution, deltaMm * clipperScale);
+    return cleanClipperPaths(solution);
+  };
+
+  // The shape a "Clip to area" design is clipped to: the area itself, or — with its margin on —
+  // the area shrunk by that margin (measured from the area's real borders, so the small gap-closing
+  // growth added when the area was found is taken back off too). Cached per area + margin, since
+  // every render and the export ask for it.
+  const getInteriorClipAreaPaths = (clipArea) => {
+    const marginOn = clipArea.marginEnabled !== false && n(clipArea.margin, 0) > 0;
+    const inset = marginOn ? n(clipArea.margin, 0) + n(clipArea.grownBy, 0) : 0;
+    const cached = clipAreaPathsCache.get(clipArea.paths);
+    if (cached && cached.inset === inset) return cached.result;
+    const base = evenOddUnionClipperPaths(clipArea.paths.map(toClipperPath));
+    const result = inset > 0 ? offsetClipperPathsMm(base, -inset) : base;
+    clipAreaPathsCache.set(clipArea.paths, { inset, result });
+    return result;
+  };
+
+  // ---- Line thickness (any item, + grows / − thins) ----
+  // The item's final cut shape — exactly as exported (bends, follow-top, rotation, holes, strokes
+  // all applied, clips not yet) — offset by `lineThicken` mm with sharp (mitered, capped) corners.
+  // Done after every other modification, so the change is the same amount everywhere on the shape
+  // you see. Negative values thin it; parts narrower than twice the amount vanish (`lost` counts
+  // them). Returns { paths, lost } (Clipper paths, outer/hole oriented, board coords) or null.
+  // Cached per item, since rendering and export both ask for it.
+  const getInteriorLineThickenRegion = (design) => {
+    const amount = n(design?.lineThicken, 0);
+    if (!amount || !design || design.kind === 'eraser') return null;
+    if (isInteriorGroup(design) && !design.bendPoints) return null; // its children carry it
+    // Fast path: items are replaced (never mutated) on every edit, so the very same object means
+    // the same shape — unless it follows the frame's curve, which can change on its own.
+    const hasFollowTop = Boolean(design.followTop) || (isInteriorGroup(design) && JSON.stringify(design.children || []).includes('"followTop":{'));
+    const frameKey = hasFollowTop ? getFollowTopFrameKey(design) : '';
+    const byObject = interiorLineThickenObjectCache.get(design);
+    if (byObject && byObject.frameKey === frameKey) return byObject.result;
+    const key = `${JSON.stringify(design)}::${frameKey}`;
+    const cached = interiorLineThickenCacheRef.current.get(design.id);
+    if (cached && cached.key === key) {
+      interiorLineThickenObjectCache.set(design, { frameKey, result: cached.result });
+      return cached.result;
+    }
+
+    // The plain shape: no thickening (no recursion), no clips (they're applied afterwards, like any
+    // item), and white, since a lone black item would export as "nothing cut".
+    const plain = (item) => {
+      const { clipArea: _area, clipSourceId: _source, ...rest } = item;
+      return isInteriorGroup(rest)
+        ? { ...rest, color: 'white', lineThicken: 0, children: (rest.children || []).map(plain) }
+        : { ...rest, color: 'white', lineThicken: 0 };
+    };
+    const { contours } = collectInteriorDesignContours([plain(design)], { includeLivePattern: false, clipEnabled: false });
+    const base = evenOddUnionClipperPaths(contours
+      .filter(contour => contour.closed && contour.points.length >= 3)
+      .map(contour => toClipperPath(contour.points)));
+    const paths = offsetClipperPathsMm(base, amount);
+    const countParts = (set) => set.filter(path => ClipperLib.Clipper.Orientation(path)).length;
+    const result = { paths, lost: Math.max(0, countParts(base) - countParts(paths)) };
+    interiorLineThickenCacheRef.current.set(design.id, { key, result });
+    interiorLineThickenObjectCache.set(design, { frameKey, result });
+    return result;
+  };
+
+  // The line-thickened shape trimmed by the item's clips (margin, Clip, Clip to area).
+  const getInteriorLineThickenClippedPaths = (design, clipOptions) => {
+    const region = getInteriorLineThickenRegion(design);
+    if (!region) return null;
+    const clipPolygons = getInteriorClipPolygonsForDesign(design, clipOptions);
+    if (!clipPolygons.length || !region.paths.length) return region.paths;
+    // Both inputs are cached objects, so the same pair means the same answer.
+    const cached = interiorLineThickenClipCacheRef.current.get(design.id);
+    if (cached && cached.region === region && cached.clipPolygons === clipPolygons) return cached.result;
+    const result = intersectInteriorPathsWithClip(region.paths, clipPolygons);
+    interiorLineThickenClipCacheRef.current.set(design.id, { region, clipPolygons, result });
+    return result;
+  };
+
+  const intersectInteriorPathsWithClip = (paths, clipPolygons) => {
+    const clipper = new ClipperLib.Clipper();
+    clipper.AddPaths(paths, ClipperLib.PolyType.ptSubject, true);
+    clipper.AddPaths(cleanClipperPaths(clipPolygons.map(toClipperPath)), ClipperLib.PolyType.ptClip, true);
+    const solution = new ClipperLib.Paths();
+    clipper.Execute(ClipperLib.ClipType.ctIntersection, solution, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+    return cleanClipperPaths(solution);
+  };
+
+  // ---- Cut tool: split an SVG in two along a line of draggable points ----
+  const canInteriorDesignBeCut = (design) => Boolean(design) && (isImportedInteriorSvg(design) || design.kind === 'editableSvg');
+
+  // The SVG's finished shape as it would be cut out (bend, follow-top, rotation and line thickness
+  // included, clips not — the pieces keep those), as oriented outer/hole Clipper paths.
+  const getInteriorCutRegion = (design) => {
+    const cached = interiorCutRegionRef.current;
+    if (cached?.design === design) return cached.paths;
+    const thickened = getInteriorLineThickenRegion(design);
+    let paths = thickened?.paths;
+    if (!paths) {
+      const { clipArea: _area, clipSourceId: _source, ...plain } = design;
+      const { contours } = collectInteriorDesignContours([{ ...plain, color: 'white' }], { includeLivePattern: false, clipEnabled: false });
+      paths = evenOddUnionClipperPaths(contours
+        .filter(contour => contour.closed && contour.points.length >= 3)
+        .map(contour => toClipperPath(contour.points)));
+    }
+    const points = paths.map(path => path.map(point => [point.X / clipperScale, point.Y / clipperScale]));
+    interiorCutRegionRef.current = {
+      design,
+      paths,
+      points: points.flat(),
+      pathD: buildInteriorContoursPathD(points.map(contour => ({ points: contour, closed: true })))
+    };
+    return paths;
+  };
+
+  // The cut line's geometry plus the shape's drawn path, for the live preview (no solving).
+  const getInteriorCutPreview = (design, points) => {
+    if (!getInteriorCutRegion(design).length) return null;
+    const { points: regionPoints, pathD } = interiorCutRegionRef.current;
+    const geometry = getInteriorCutGeometry(points, regionPoints);
+    return geometry ? { ...geometry, pathD } : null;
+  };
+
+  // Past its two end points the cut carries on straight, so it always goes all the way through:
+  // returns the points where those extensions reach a circle far outside everything.
+  const getInteriorCutGeometry = (points, regionPoints) => {
+    const bbox = getContoursBoundingBox([{ points: [...regionPoints, ...points] }]);
+    const cx = (bbox.minX + bbox.maxX) / 2;
+    const cy = (bbox.minY + bbox.maxY) / 2;
+    const radius = Math.hypot(bbox.maxX - bbox.minX, bbox.maxY - bbox.minY) * 2 + 10;
+    const extend = (from, to) => {
+      const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
+      if (length < 0.000001) return null;
+      const ux = (to[0] - from[0]) / length;
+      const uy = (to[1] - from[1]) / length;
+      const ox = to[0] - cx;
+      const oy = to[1] - cy;
+      const b = ox * ux + oy * uy;
+      const t = -b + Math.sqrt(Math.max(0, b * b - (ox * ox + oy * oy - radius * radius)));
+      return [to[0] + ux * t, to[1] + uy * t];
+    };
+    const start = extend(points[1], points[0]);
+    const end = extend(points[points.length - 2], points[points.length - 1]);
+    if (!start || !end) return null;
+    // One side of the cut: along the line, then back around the circle from its end to its start.
+    const startAngle = Math.atan2(start[1] - cy, start[0] - cx);
+    let endAngle = Math.atan2(end[1] - cy, end[0] - cx);
+    while (endAngle > startAngle) endAngle -= Math.PI * 2;
+    const steps = Math.max(1, Math.ceil((startAngle - endAngle) / (Math.PI / 32)));
+    const rim = Array.from({ length: steps - 1 }, (_, index) => {
+      const angle = endAngle + (startAngle - endAngle) * (index + 1) / steps;
+      return [cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius];
+    });
+    return { start, end, side: [start, ...points, end, ...rim] };
+  };
+
+  // The two sides of the cut as Clipper path sets (either may be empty if the line misses the SVG).
+  const getInteriorCutPieces = (design, points) => {
+    const region = getInteriorCutRegion(design);
+    if (!region.length) return null;
+    const geometry = getInteriorCutGeometry(points, interiorCutRegionRef.current.points);
+    if (!geometry) return null;
+    const solve = (clipType) => {
+      const clipper = new ClipperLib.Clipper();
+      clipper.AddPaths(region, ClipperLib.PolyType.ptSubject, true);
+      clipper.AddPath(toClipperPath(geometry.side), ClipperLib.PolyType.ptClip, true);
+      const solution = new ClipperLib.Paths();
+      clipper.Execute(clipType, solution, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftEvenOdd);
+      return cleanClipperPaths(solution);
+    };
+    return [solve(ClipperLib.ClipType.ctIntersection), solve(ClipperLib.ClipType.ctDifference)];
+  };
+
+  const startInteriorCut = (design) => {
+    if (!canInteriorDesignBeCut(design)) return;
+    interiorCutRegionRef.current = null; // the frame (which a follow-top shape depends on) may have changed
+    const region = getInteriorCutRegion(design);
+    if (!region.length) {
+      showInteriorPositionMessage('This SVG has no filled shape to cut.');
+      return;
+    }
+    const bbox = getContoursBoundingBox([{ points: interiorCutRegionRef.current.points }]);
+    const midX = (bbox.minX + bbox.maxX) / 2;
+    const overhang = (bbox.maxY - bbox.minY) * 0.08;
+    clearMeasureTool();
+    cancelInteriorShapeTool();
+    setInteriorAreaPick(null);
+    setShowInteriorExportPreview(false);
+    setInteriorCut({ designId: design.id, points: [[midX, bbox.minY - overhang], [midX, bbox.maxY + overhang]], dragIndex: null });
+  };
+
+  const applyInteriorCut = () => {
+    const design = interiorDesigns.find(item => item.id === interiorCut?.designId);
+    if (!design) return;
+    const pieces = (getInteriorCutPieces(design, interiorCut.points) || [])
+      .map(paths => paths.map(fromClipperPath).filter(points => points.length >= 3))
+      .filter(contours => contours.length);
+    if (pieces.length < 2) {
+      showInteriorPositionMessage('The cut line doesn\'t cross the SVG. Drag it across the part you want to cut.');
+      return;
+    }
+    // Bend and line thickness are already part of the pieces' outlines. Re-applying thickness would
+    // grow the new edges too, so the pieces would no longer meet exactly.
+    const pieceDesigns = pieces.map((contours, index) => ({
+      id: crypto.randomUUID(),
+      kind: 'editableSvg',
+      name: `${design.name || 'SVG'} piece ${index + 1}`,
+      color: design.color,
+      exportable: design.exportable,
+      warnings: [],
+      aspectLocked: false,
+      rotation: 0,
+      mirrorX: false,
+      mirrorY: false,
+      pointEditMode: false,
+      bendPoints: null,
+      contours: contours.map(points => ({ points, closed: true })),
+      lineThicken: 0,
+      ...(design.clipArea ? { clipArea: design.clipArea } : {}),
+      ...(design.clipSourceId ? { clipSourceId: design.clipSourceId } : {})
+    }));
+    applyInteriorDesigns(
+      prev => prev.flatMap(item => (item.id === design.id ? pieceDesigns : [item])),
+      { selectedId: pieceDesigns[0].id }
+    );
+    setInteriorCut(null);
+  };
+
+  // Left presses while cutting only ever move the cut's own points; a "+" handle adds one first.
+  const handleInteriorCutMouseDown = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { cutPoint, cutInsert } = e.target.dataset || {};
+    const point = getSvgPoint(e);
+    if (cutPoint !== undefined) {
+      setInteriorCut(prev => (prev ? { ...prev, dragIndex: Number(cutPoint) } : prev));
+    } else if (cutInsert !== undefined) {
+      const index = Number(cutInsert);
+      setInteriorCut(prev => (prev ? {
+        ...prev,
+        points: [...prev.points.slice(0, index), [point.x, point.y], ...prev.points.slice(index)],
+        dragIndex: index
+      } : prev));
+    }
+  };
+
+  const handleInteriorCutMouseMove = (e) => {
+    if (panState) return;
+    e.stopPropagation();
+    if (interiorCut.dragIndex === null) return;
+    const point = getSvgPoint(e);
+    setInteriorCut(prev => (prev && prev.dragIndex !== null ? {
+      ...prev,
+      points: prev.points.map((item, index) => (index === prev.dragIndex ? [point.x, point.y] : item))
+    } : prev));
+  };
+
+  const removeInteriorCutPoint = (index) => {
+    setInteriorCut(prev => (prev && prev.points.length > 2
+      ? { ...prev, points: prev.points.filter((_, i) => i !== index), dragIndex: null }
+      : prev));
+  };
+
+  const polyTreeToInteriorIslands = (polyTree, color) => {
+    const islands = [];
+    const visit = (node) => {
+      node.Childs().forEach(child => {
+        if (child.IsHole()) return;
+        const outer = fromClipperPath(child.Contour());
+        const holes = child.Childs().map(hole => fromClipperPath(hole.Contour())).filter(hole => hole.length >= 3);
+        const rawPaths = [child.Contour(), ...child.Childs().map(hole => hole.Contour())];
+        if (outer.length >= 3) islands.push({ color, outer, holes, rawPaths });
+        // Islands sitting inside this island's holes.
+        child.Childs().forEach(hole => visit(hole));
+      });
+    };
+    visit(polyTree);
+    return islands;
+  };
+
+  // Every island of the current board, ignoring `excludeIds` (the designs being clipped, which
+  // shouldn't define the area they're clipped to). Built from the same white/black result as the
+  // DXF export, so the islands are exactly what gets cut.
+  const getInteriorAreaIslands = (excludeIds = []) => {
+    const exclude = new Set(excludeIds);
+    const others = interiorDesignsRef.current.filter(design => !exclude.has(design.id));
+    const { contours } = collectInteriorDesignContours(others);
+    // The export's white result is a clean outer/hole set, so even-odd gives exactly the white area
+    // (and orients it properly for offsetting).
+    const white = evenOddUnionClipperPaths(contours
+      .filter(contour => contour.closed && contour.points.length >= 3)
+      .map(contour => toClipperPath(contour.points)));
+    const body = unionClipperPaths(orientClipperPaths(getCleanMainBodyPanelVertexSets().map(panel => toClipperPath(transformPoints(panel)))));
+    if (!body.length) return [];
+
+    const offsetPaths = offsetClipperPathsMm;
+    const solve = (clipType, clipPaths) => {
+      const clipper = new ClipperLib.Clipper();
+      clipper.AddPaths(body, ClipperLib.PolyType.ptSubject, true);
+      if (clipPaths.length) clipper.AddPaths(clipPaths, ClipperLib.PolyType.ptClip, true);
+      const tree = new ClipperLib.PolyTree();
+      clipper.Execute(clipType, tree, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+      return tree;
+    };
+    const toClipArea = (paths) => paths.map(fromClipperPath).filter(points => points.length >= 3);
+
+    // A dividing line drawn a hair short of the edge (or of another line) would leave the black
+    // sections joined by a sliver, so gaps narrower than 2 × this are treated as closed: grow the
+    // white before splitting the black, then grow each black section back to full size for its clip.
+    const GAP_CLOSE_MM = 1;
+    const blackIslands = polyTreeToInteriorIslands(solve(ClipperLib.ClipType.ctDifference, offsetPaths(white, GAP_CLOSE_MM)), 'black')
+      .map(island => ({ ...island, clipPaths: toClipArea(offsetPaths(island.rawPaths, GAP_CLOSE_MM)), grownBy: GAP_CLOSE_MM }));
+    const whiteIslands = white.length
+      ? polyTreeToInteriorIslands(solve(ClipperLib.ClipType.ctIntersection, white), 'white')
+        .map(island => ({ ...island, clipPaths: toClipArea(island.rawPaths), grownBy: 0 }))
+      : [];
+
+    return [...whiteIslands, ...blackIslands].map(({ rawPaths: _raw, ...island }) => island);
+  };
+
+  const findInteriorIslandAt = (islands, point) => (
+    (islands || []).find(island => (
+      pointInPolygon([point.x, point.y], island.outer)
+      && !island.holes.some(hole => pointInPolygon([point.x, point.y], hole))
+    )) || null
+  );
+
+  const startInteriorAreaClipPick = () => {
+    const ids = selectedInteriorDesignIdsRef.current.length
+      ? selectedInteriorDesignIdsRef.current
+      : (selectedInteriorDesignIdRef.current ? [selectedInteriorDesignIdRef.current] : []);
+    if (!ids.length) return;
+    const islands = getInteriorAreaIslands(ids);
+    if (!islands.length) {
+      showInteriorPositionMessage('No areas found on this panel.');
+      return;
+    }
+    setInteriorAreaPick({ ids, islands, hovered: null });
+  };
+
+  const applyInteriorAreaClip = (island) => {
+    const ids = new Set(interiorAreaPick?.ids || []);
+    const clipArea = {
+      color: island.color,
+      paths: island.clipPaths?.length ? island.clipPaths : [island.outer, ...island.holes],
+      grownBy: n(island.grownBy, 0),
+      // Like "Margin & Clip" for the panel: starts at the panel's margin, adjustable per area.
+      margin: interiorMargin,
+      marginEnabled: true
+    };
+    const withArea = (design) => (
+      isInteriorGroup(design)
+        ? { ...design, clipArea, children: (design.children || []).map(withArea) }
+        : { ...design, clipArea }
+    );
+    applyInteriorDesigns(prev => prev.map(design => (ids.has(design.id) ? withArea(design) : design)), { history: true });
+    setInteriorAreaPick(null);
+  };
+
+  // Changes the margin settings ({ margin, marginEnabled }) of the selected designs' clip areas.
+  const updateInteriorAreaClipMargin = (changes) => {
+    const ids = new Set(selectedInteriorDesignIdsRef.current);
+    const withChanges = (design) => {
+      const next = design.clipArea ? { ...design, clipArea: { ...design.clipArea, ...changes } } : design;
+      return isInteriorGroup(next) ? { ...next, children: (next.children || []).map(withChanges) } : next;
+    };
+    applyInteriorDesigns(prev => prev.map(design => (ids.has(design.id) ? withChanges(design) : design)), { history: true });
+  };
+
+  const removeInteriorAreaClip = () => {
+    const ids = new Set(selectedInteriorDesignIdsRef.current);
+    const withoutArea = (design) => {
+      const { clipArea: _removed, ...rest } = design;
+      return isInteriorGroup(rest) ? { ...rest, children: (rest.children || []).map(withoutArea) } : rest;
+    };
+    applyInteriorDesigns(prev => prev.map(design => (ids.has(design.id) ? withoutArea(design) : design)), { history: true });
   };
 
   const selectInteriorShapeTool = (kind) => {
@@ -5389,8 +6191,22 @@ export default function App() {
       ? IMPORTED_SVG_HIT_TOLERANCE_PX / Math.max(0.0001, scale * viewZoom)
       : 0;
 
-    return flattenInteriorDesigns(interiorDesignsRef.current).some(design => {
+    // flattenInteriorDesignsForExport keeps a bent group as one leaf — its children aren't drawn
+    // where their own geometry says, so they can't be hit-tested individually.
+    return flattenInteriorDesignsForExport(interiorDesignsRef.current).some(design => {
       if ((design.color || 'white') !== 'white') return false;
+
+      // A bent design is hit-tested against the bent shape you see, not its original geometry.
+      const bentContours = getBentInteriorDesignWorldContours(design);
+      if (bentContours) {
+        if (bentContours.some(contour => (
+          contour.closed !== false && contour.color !== 'black' && pointInPolygon([px, py], contour.points)
+        ))) return true;
+        // Same grab tolerance as an imported SVG, so bent line art is as easy to pick up.
+        return importedSvgToleranceMm > 0 && bentContours.some(contour => (
+          contour.color !== 'black' && distancePointToPolyline([px, py], contour.points, contour.closed !== false) <= importedSvgToleranceMm
+        ));
+      }
 
       if (isImportedInteriorSvg(design)) {
         return isPointNearImportedSvgVisibleSurface(design, point, importedSvgToleranceMm);
@@ -5417,7 +6233,11 @@ export default function App() {
       if (design.kind === 'polygon') return pointInPolygon([px, py], design.points || []);
 
       if (design.kind === 'line' || design.kind === 'arc' || design.kind === 'editableSvg') {
-        return getInteriorShapeContours(design).some(contour => pointInPolygon([px, py], contour));
+        const contours = getInteriorShapeContours(design);
+        if (contours.some(contour => pointInPolygon([px, py], contour))) return true;
+        // A converted SVG keeps the imported SVG's grab tolerance around its lines.
+        return design.kind === 'editableSvg' && importedSvgToleranceMm > 0
+          && contours.some(contour => distancePointToPolyline([px, py], contour, true) <= importedSvgToleranceMm);
       }
 
       return false;
@@ -5468,16 +6288,7 @@ export default function App() {
 
     applyInteriorDesigns(prev => prev.map(item => {
       if (!selectedInteriorDesignIdsRef.current.includes(item.id)) return item;
-      const bounds = getInteriorObjectBounds(item);
-      return {
-        ...item,
-        ...applyInteriorObjectBounds(item, {
-          x: bounds.x + dx,
-          y: bounds.y + dy,
-          width: bounds.width,
-          height: bounds.height
-        })
-      };
+      return { ...item, ...translateInteriorDesign(item, dx, dy) };
     }), { history: true });
     return true;
   };
@@ -5572,18 +6383,18 @@ export default function App() {
       applyInteriorDesigns(prev => prev.map(item => {
         if (!selectedInteriorDesignIdsRef.current.includes(item.id)) return item;
 
-        const bounds = getInteriorObjectBounds(item);
+        const bounds = getInteriorObjectDisplayBounds(item);
         const itemCenterX = bounds.x + bounds.width / 2;
         const itemCenterY = bounds.y + bounds.height / 2;
 
         return {
           ...item,
-          ...applyInteriorObjectBounds(item, {
-            x: bounds.x + (mode === 'center-x' ? targetCenterX - itemCenterX : 0),
-            y: bounds.y + (mode === 'center-y' ? targetCenterY - itemCenterY : 0),
-            width: bounds.width,
-            height: bounds.height
-          })
+          ...translateInteriorDesign(
+            item,
+            mode === 'center-x' ? targetCenterX - itemCenterX : 0,
+            mode === 'center-y' ? targetCenterY - itemCenterY : 0,
+            bounds
+          )
         };
       }), { history: true });
       return;
@@ -5692,7 +6503,7 @@ export default function App() {
     };
     const leftToRight = interiorSelectionBox.x2 >= interiorSelectionBox.x1;
     const selectedIds = interiorDesignsRef.current.filter(design => {
-      const bounds = getInteriorObjectBounds(design);
+      const bounds = getInteriorObjectDisplayBounds(design);
       const touches = bounds.x <= box.x + box.width
         && bounds.x + bounds.width >= box.x
         && bounds.y <= box.y + box.height
@@ -6059,6 +6870,41 @@ export default function App() {
   // Converts the currently selected interior design(s) into a standalone SVG (flattened to plain
   // filled paths, same way DXF export flattens contours) and writes it into the linked library —
   // the mirror-image operation of "Add SVGs"/dragging a library item onto the canvas.
+  // Turns designs into a standalone black-on-transparent SVG of their cut outlines (as exported:
+  // bends, rotation, holes, strokes all applied), like the files in the SVG library. Returns
+  // { svgText, width, height, bbox } with bbox in board mm, or null if nothing has a closed outline.
+  const buildSvgTextFromInteriorDesigns = (designs, { padding = 0, ignoreClips = false } = {}) => {
+    // A black shape on its own would export as "nothing cut", so render the motif's shape as white;
+    // with ignoreClips the panel margin / clip areas don't trim it either.
+    const prepared = ignoreClips
+      ? designs.map(design => {
+        const strip = (item) => {
+          const { clipArea: _area, clipSourceId: _source, ...rest } = item;
+          return isInteriorGroup(rest) ? { ...rest, color: 'white', children: (rest.children || []).map(strip) } : { ...rest, color: 'white' };
+        };
+        return strip(design);
+      })
+      : designs;
+    const exportData = collectInteriorDesignContours(prepared, { includeLivePattern: false, ...(ignoreClips ? { clipEnabled: false } : {}) });
+    const closedContours = exportData.contours.filter(contour => contour.closed && (contour.points || []).length >= 3);
+    const bbox = getContoursBoundingBox(closedContours);
+    if (!closedContours.length || !bbox) return null;
+
+    const width = Math.max(1, bbox.maxX - bbox.minX) + padding * 2;
+    const height = Math.max(1, bbox.maxY - bbox.minY) + padding * 2;
+    const pathD = closedContours.map(contour => {
+      const [first, ...rest] = contour.points.map(([x, y]) => [x - bbox.minX + padding, y - bbox.minY + padding]);
+      const segments = rest.map(([x, y]) => `L ${x} ${y}`).join(' ');
+      return `M ${first[0]} ${first[1]} ${segments} Z`;
+    }).join(' ');
+    return {
+      svgText: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><path d="${pathD}" fill="#000000" fill-rule="nonzero"/></svg>`,
+      width,
+      height,
+      bbox
+    };
+  };
+
   const saveSelectedInteriorDesignToSvgLibrary = async () => {
     if (!linkedSvgLibraryHandle) return;
     const ids = selectedInteriorDesignIds.length
@@ -6069,26 +6915,11 @@ export default function App() {
     const selected = interiorDesignsRef.current.filter(design => ids.includes(design.id));
     if (!selected.length) return;
 
-    const exportData = collectInteriorDesignContours(selected, { includeLivePattern: false });
-    const closedContours = exportData.contours.filter(contour => contour.closed && (contour.points || []).length >= 3);
-    const bbox = getContoursBoundingBox(closedContours);
-    if (!closedContours.length || !bbox) {
+    const built = buildSvgTextFromInteriorDesigns(selected, { padding: 2 });
+    if (!built) {
       window.alert('Nothing in the current selection can be saved as an SVG.');
       return;
     }
-
-    const padding = 2;
-    const width = Math.max(1, bbox.maxX - bbox.minX) + padding * 2;
-    const height = Math.max(1, bbox.maxY - bbox.minY) + padding * 2;
-    const normalizedContours = closedContours.map(contour => ({
-      ...contour,
-      points: contour.points.map(([x, y]) => [x - bbox.minX + padding, y - bbox.minY + padding])
-    }));
-    const pathD = normalizedContours.map(contour => {
-      const [first, ...rest] = contour.points;
-      const segments = rest.map(([x, y]) => `L ${x} ${y}`).join(' ');
-      return `M ${first[0]} ${first[1]} ${segments} Z`;
-    }).join(' ');
 
     const defaultName = selected.length === 1 ? (selected[0].name || 'My design') : 'My design';
     const name = window.prompt('Save to SVG library as', defaultName);
@@ -6096,7 +6927,7 @@ export default function App() {
     const trimmedName = name.trim().replace(/[\\/:*?"<>|]+/g, '-');
     if (!trimmedName) return;
 
-    const svgText = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><path d="${pathD}" fill="#000000" fill-rule="nonzero"/></svg>`;
+    const { svgText } = built;
     const folderName = selectedInteriorSvgLibraryFolder || 'General';
 
     setLinkedSvgLibraryBusy(true);
@@ -6608,6 +7439,22 @@ export default function App() {
       next.clipBounds = { ...next.clipBounds, x: n(next.clipBounds.x, 0) + dx, y: n(next.clipBounds.y, 0) + dy };
     }
 
+    // A bend line is positioned in the same space as the geometry it bends, so it moves with it.
+    if (next.bendPoints) next.bendPoints = next.bendPoints.map(shiftPoint);
+    // A pasted/imported copy brings its clip area along, so it isn't masked by the original's area.
+    if (next.clipArea) next.clipArea = { ...next.clipArea, paths: (next.clipArea.paths || []).map(path => path.map(shiftPoint)) };
+
+    if (next.kind === 'editableSvg') {
+      return {
+        ...next,
+        contours: (next.contours || []).map(contour => ({ ...contour, points: (contour.points || []).map(shiftPoint) }))
+      };
+    }
+
+    if (next.kind === 'patternAlongPath') {
+      return { ...next, pathPoints: (next.pathPoints || []).map(shiftPoint) };
+    }
+
     if (isInteriorGroup(next)) {
       return {
         ...next,
@@ -6693,6 +7540,9 @@ export default function App() {
       outerFrameCleanPolygons: getPresentationOuterFrameCleanVertexSets().map(panel => transformPoints(panel)),
       outerFrameEarOffset: Math.max(topEarDepth, rightEarDepth, bottomEarDepth, leftEarDepth, splitEarDepth),
       marginBoundarySets: interiorMarginBoundarySets.map(panel => panel.map(point => [...point])),
+      // This board's own curved top (board coords, ~1 mm steps), so its "follow top curve" items
+      // follow THIS frame when exported later, whichever board happens to be open then.
+      topCurve: getCurrentTopCurvePoints(),
       frame: {
         width: safeWidth,
         height: safeHeight,
@@ -6919,18 +7769,22 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
 
+    // The base box gives the rotation pivot (what the design actually spins around); the displayed
+    // box is what moves/resizes act on, so a bent design behaves as the shape you see.
     const bounds = getInteriorObjectBounds(design);
     const [centerX, centerY] = getInteriorTransformCenter(bounds);
     const selectedIds = selectedInteriorDesignIdsRef.current;
     if (!(selectedIds.includes(design.id) && selectedIds.length > 1)) setInteriorSelection([design.id]);
     interiorDragStartSnapshotRef.current = cloneInteriorDesigns(interiorDesignsRef.current);
     if (mode === 'move' && selectedIds.includes(design.id) && selectedIds.length > 1) {
+      const selected = interiorDesignsRef.current.filter(item => selectedIds.includes(item.id));
       setInteriorDrag({
         id: design.id,
         ids: selectedIds,
         mode: 'multi-move',
         startMouse: [point.x, point.y],
-        startDesigns: interiorDesignsRef.current.filter(item => selectedIds.includes(item.id)).map(item => ({ ...item, ...getInteriorObjectBounds(item) }))
+        startDesigns: selected.map(item => ({ ...item, ...getInteriorObjectBounds(item) })),
+        startDisplayBounds: Object.fromEntries(selected.map(item => [item.id, getInteriorObjectDisplayBounds(item)]))
       });
       return;
     }
@@ -6946,7 +7800,8 @@ export default function App() {
         startMouse: [point.x, point.y],
         startAngle: Math.atan2(point.y - gcy, point.x - gcx),
         startGroup: group,
-        startDesigns: selected.map(item => ({ ...item, ...getInteriorObjectBounds(item) }))
+        startDesigns: selected.map(item => ({ ...item, ...getInteriorObjectBounds(item) })),
+        startDisplayBounds: Object.fromEntries(selected.map(item => [item.id, getInteriorObjectDisplayBounds(item)]))
       });
       return;
     }
@@ -6958,11 +7813,12 @@ export default function App() {
       startMouse: [point.x, point.y],
       startAngle: Math.atan2(point.y - centerY, point.x - centerX),
       transformCenter: [centerX, centerY],
+      startDisplayBounds: getInteriorObjectDisplayBounds(design),
       startDesign: {
         ...design,
         ...bounds,
-        aspectLocked: design.aspectLocked,
-        aspectRatio: design.aspectRatio || (bounds.width / bounds.height)
+        aspectLocked: interiorAspectLocked,
+        aspectRatio: getInteriorLockRatio(design)
       }
     });
   };
@@ -7056,12 +7912,7 @@ export default function App() {
         if (!startItem) return item;
         return {
           ...item,
-          ...applyInteriorObjectBounds(startItem, {
-            x: startItem.x + dx,
-            y: startItem.y + dy,
-            width: startItem.width,
-            height: startItem.height
-          })
+          ...translateInteriorDesign(startItem, dx, dy, interiorDrag.startDisplayBounds[item.id])
         };
       }), { history: false });
       return;
@@ -7085,19 +7936,33 @@ export default function App() {
         nextGroup.height = proposedHeight;
       }
 
+      if (interiorAspectLocked) {
+        const groupRatio = group.width / Math.max(0.0001, group.height);
+        const widthDriven = handle.includes('e') || handle.includes('w');
+        const heightDriven = handle.includes('n') || handle.includes('s');
+        if (widthDriven && (!heightDriven || Math.abs(dx) >= Math.abs(dy))) {
+          nextGroup.height = Math.max(minSize, nextGroup.width / groupRatio);
+          if (handle.includes('n')) nextGroup.y = group.y + group.height - nextGroup.height;
+        } else {
+          nextGroup.width = Math.max(minSize, nextGroup.height * groupRatio);
+          if (handle.includes('w')) nextGroup.x = group.x + group.width - nextGroup.width;
+        }
+      }
+
       const scaleX = nextGroup.width / Math.max(0.0001, group.width);
       const scaleY = nextGroup.height / Math.max(0.0001, group.height);
       applyInteriorDesigns(prev => prev.map(item => {
         const startItem = interiorDrag.startDesigns.find(design => design.id === item.id);
         if (!startItem) return item;
+        const itemBounds = interiorDrag.startDisplayBounds[item.id];
         return {
           ...item,
           ...applyInteriorObjectBounds(startItem, {
-            x: nextGroup.x + (startItem.x - group.x) * scaleX,
-            y: nextGroup.y + (startItem.y - group.y) * scaleY,
-            width: startItem.width * scaleX,
-            height: startItem.height * scaleY
-          })
+            x: nextGroup.x + (itemBounds.x - group.x) * scaleX,
+            y: nextGroup.y + (itemBounds.y - group.y) * scaleY,
+            width: itemBounds.width * scaleX,
+            height: itemBounds.height * scaleY
+          }, itemBounds)
         };
       }), { history: false });
       return;
@@ -7115,17 +7980,14 @@ export default function App() {
       applyInteriorDesigns(prev => prev.map(item => {
         const startItem = interiorDrag.startDesigns.find(design => design.id === item.id);
         if (!startItem) return item;
+        // Orbit the item's own pivot (base center) around the group center, then spin it about
+        // that pivot by the same angle — a rigid rotation of whatever the item looks like.
         const [cx, cy] = getInteriorTransformCenter(startItem);
         const centerDx = cx - gcx;
         const centerDy = cy - gcy;
         const nextCx = gcx + centerDx * cos - centerDy * sin;
         const nextCy = gcy + centerDx * sin + centerDy * cos;
-        const moved = applyInteriorObjectBounds(startItem, {
-          x: nextCx - startItem.width / 2,
-          y: nextCy - startItem.height / 2,
-          width: startItem.width,
-          height: startItem.height
-        });
+        const moved = translateInteriorDesign(startItem, nextCx - cx, nextCy - cy, interiorDrag.startDisplayBounds[item.id]);
         return {
           ...item,
           ...moved,
@@ -7136,12 +7998,7 @@ export default function App() {
     }
 
     if (interiorDrag.mode === 'move') {
-      updateInteriorDesign(interiorDrag.id, applyInteriorObjectBounds(start, {
-        x: start.x + dx,
-        y: start.y + dy,
-        width: start.width,
-        height: start.height
-      }), { history: false });
+      updateInteriorDesign(interiorDrag.id, translateInteriorDesign(start, dx, dy, interiorDrag.startDisplayBounds), { history: false });
       return;
     }
 
@@ -7155,6 +8012,41 @@ export default function App() {
     }
 
     if (interiorDrag.mode === 'point') {
+      // Point handles are drawn through the design's own rotation/mirror, so map the mouse delta
+      // back through it (un-mirror, then un-rotate) for the handle to follow the cursor.
+      const pointRotRad = n(start.rotation, 0) * Math.PI / 180;
+      let worldDx = point.x - interiorDrag.startMouse[0];
+      let worldDy = point.y - interiorDrag.startMouse[1];
+      // Bend control points snap to the middle of an ear's outer edge (hold Alt to place freely).
+      // It only places the point: the shape still moves, resizes and bends freely afterwards.
+      let bendSnapTarget = null;
+      const bendHandleIndex = String(interiorDrag.handle).startsWith('bend-')
+        ? Number(String(interiorDrag.handle).replace('bend-', ''))
+        : -1;
+      if (bendHandleIndex >= 0 && start.bendPoints?.[bendHandleIndex] && !e.altKey) {
+        const startWorld = transformInteriorDesignPoint(start, start.bendPoints[bendHandleIndex]);
+        const handleWorld = [startWorld[0] + worldDx, startWorld[1] + worldDy];
+        const snapToleranceMm = 14 / Math.max(0.0001, scale * viewZoom);
+        let bestDist = snapToleranceMm;
+        getInteriorEarSnapTargets().forEach(target => {
+          const dist = Math.hypot(target[0] - handleWorld[0], target[1] - handleWorld[1]);
+          if (dist <= bestDist) {
+            bestDist = dist;
+            bendSnapTarget = target;
+          }
+        });
+        if (bendSnapTarget) {
+          worldDx = bendSnapTarget[0] - startWorld[0];
+          worldDy = bendSnapTarget[1] - startWorld[1];
+        }
+      }
+      if (bendHandleIndex >= 0 && (interiorDrag.bendSnapTarget?.[0] !== bendSnapTarget?.[0] || interiorDrag.bendSnapTarget?.[1] !== bendSnapTarget?.[1])) {
+        setInteriorDrag(prev => (prev ? { ...prev, bendSnapTarget } : prev));
+      }
+      const mirroredPointDx = (start.mirrorX ? -1 : 1) * worldDx;
+      const mirroredPointDy = (start.mirrorY ? -1 : 1) * worldDy;
+      const dx = mirroredPointDx * Math.cos(pointRotRad) + mirroredPointDy * Math.sin(pointRotRad);
+      const dy = -mirroredPointDx * Math.sin(pointRotRad) + mirroredPointDy * Math.cos(pointRotRad);
       const next = { ...start };
       if (interiorDrag.handle === 'p1') {
         next.x1 = n(start.x1, 0) + dx;
@@ -7193,27 +8085,37 @@ export default function App() {
       return;
     }
 
-    const next = { ...start };
+    // Resizes act on the displayed box (`box`), which for a bent design is the bent shape's box.
+    const box = interiorDrag.startDisplayBounds;
+    const next = { ...box };
     const handle = interiorDrag.handle;
-    const ratio = Math.max(0.0001, n(start.aspectRatio, start.width / start.height || 1));
+    const ratio = Math.max(0.0001, n(start.aspectRatio, box.width / box.height || 1));
     const rotation = n(start.rotation, 0);
+    const mirrorSx = start.mirrorX ? -1 : 1;
+    const mirrorSy = start.mirrorY ? -1 : 1;
 
-    if (rotation) {
-      // Resize in the shape's own (rotated) frame: un-rotate the mouse delta into local axes,
-      // resize there, then solve for the new center that keeps the opposite corner/edge fixed
-      // in world space (the same anchor a non-rotated resize keeps fixed).
+    if (rotation || mirrorSx < 0 || mirrorSy < 0) {
+      // Resize in the shape's own frame: map the mouse delta into local axes, resize there, then
+      // place the new box so the opposite corner/edge stays fixed in world space. The design is
+      // drawn as P + M(p - P) — M rotates then mirrors (see getInteriorDesignTransformMatrix) about
+      // its pivot P (its base center), which for a bent design isn't the displayed box's center.
+      // The resize moves P too (it maps along with the box), so solve P' + M(a' - P') = P + M(a - P)
+      // for the new box, where a/a' is the anchor before/after.
       const rotRad = rotation * Math.PI / 180;
       const cosR = Math.cos(rotRad);
       const sinR = Math.sin(rotRad);
-      const localDx = dx * cosR + dy * sinR;
-      const localDy = -dx * sinR + dy * cosR;
+      const rotate = (x, y) => [mirrorSx * (x * cosR - y * sinR), mirrorSy * (x * sinR + y * cosR)];
+      const mirroredDx = mirrorSx * dx;
+      const mirroredDy = mirrorSy * dy;
+      const localDx = mirroredDx * cosR + mirroredDy * sinR;
+      const localDy = -mirroredDx * sinR + mirroredDy * cosR;
 
-      let nextWidth = start.width;
-      let nextHeight = start.height;
-      if (handle.includes('e')) nextWidth = Math.max(minSize, start.width + localDx);
-      if (handle.includes('w')) nextWidth = Math.max(minSize, start.width - localDx);
-      if (handle.includes('s')) nextHeight = Math.max(minSize, start.height + localDy);
-      if (handle.includes('n')) nextHeight = Math.max(minSize, start.height - localDy);
+      let nextWidth = box.width;
+      let nextHeight = box.height;
+      if (handle.includes('e')) nextWidth = Math.max(minSize, box.width + localDx);
+      if (handle.includes('w')) nextWidth = Math.max(minSize, box.width - localDx);
+      if (handle.includes('s')) nextHeight = Math.max(minSize, box.height + localDy);
+      if (handle.includes('n')) nextHeight = Math.max(minSize, box.height - localDy);
 
       if (start.aspectLocked) {
         const widthDriven = handle.includes('e') || handle.includes('w');
@@ -7225,36 +8127,40 @@ export default function App() {
         }
       }
 
-      const anchorLocalX = handle.includes('e') ? -start.width / 2 : handle.includes('w') ? start.width / 2 : 0;
-      const anchorLocalY = handle.includes('s') ? -start.height / 2 : handle.includes('n') ? start.height / 2 : 0;
-      const [c0x, c0y] = getInteriorTransformCenter(start);
-      const anchorWorldX = c0x + anchorLocalX * cosR - anchorLocalY * sinR;
-      const anchorWorldY = c0y + anchorLocalX * sinR + anchorLocalY * cosR;
+      // Anchor fractions within the box: 0 = left/top edge, 1 = right/bottom edge.
+      const anchorFx = handle.includes('e') ? 0 : handle.includes('w') ? 1 : 0.5;
+      const anchorFy = handle.includes('s') ? 0 : handle.includes('n') ? 1 : 0.5;
+      const [pivotX, pivotY] = interiorDrag.transformCenter;
+      const [anchorOffX, anchorOffY] = rotate(box.x + anchorFx * box.width - pivotX, box.y + anchorFy * box.height - pivotY);
+      const anchorWorldX = pivotX + anchorOffX;
+      const anchorWorldY = pivotY + anchorOffY;
 
-      const anchorLocalXNext = handle.includes('e') ? -nextWidth / 2 : handle.includes('w') ? nextWidth / 2 : 0;
-      const anchorLocalYNext = handle.includes('s') ? -nextHeight / 2 : handle.includes('n') ? nextHeight / 2 : 0;
-      const nextCenterX = anchorWorldX - (anchorLocalXNext * cosR - anchorLocalYNext * sinR);
-      const nextCenterY = anchorWorldY - (anchorLocalXNext * sinR + anchorLocalYNext * cosR);
+      // Pivot position within the box, scaled with it, and the new anchor relative to the new pivot.
+      const scaleX = nextWidth / box.width;
+      const scaleY = nextHeight / box.height;
+      const pivotInBoxX = (pivotX - box.x) * scaleX;
+      const pivotInBoxY = (pivotY - box.y) * scaleY;
+      const [anchorFromPivotX, anchorFromPivotY] = rotate(anchorFx * nextWidth - pivotInBoxX, anchorFy * nextHeight - pivotInBoxY);
 
       updateInteriorDesign(interiorDrag.id, applyInteriorObjectBounds(start, {
-        x: nextCenterX - nextWidth / 2,
-        y: nextCenterY - nextHeight / 2,
+        x: anchorWorldX - anchorFromPivotX - pivotInBoxX,
+        y: anchorWorldY - anchorFromPivotY - pivotInBoxY,
         width: nextWidth,
         height: nextHeight
-      }), { history: false });
+      }, box), { history: false });
       return;
     }
 
-    if (handle.includes('e')) next.width = Math.max(minSize, start.width + dx);
-    if (handle.includes('s')) next.height = Math.max(minSize, start.height + dy);
+    if (handle.includes('e')) next.width = Math.max(minSize, box.width + dx);
+    if (handle.includes('s')) next.height = Math.max(minSize, box.height + dy);
     if (handle.includes('w')) {
-      const proposedWidth = Math.max(minSize, start.width - dx);
-      next.x = start.x + start.width - proposedWidth;
+      const proposedWidth = Math.max(minSize, box.width - dx);
+      next.x = box.x + box.width - proposedWidth;
       next.width = proposedWidth;
     }
     if (handle.includes('n')) {
-      const proposedHeight = Math.max(minSize, start.height - dy);
-      next.y = start.y + start.height - proposedHeight;
+      const proposedHeight = Math.max(minSize, box.height - dy);
+      next.y = box.y + box.height - proposedHeight;
       next.height = proposedHeight;
     }
 
@@ -7264,14 +8170,14 @@ export default function App() {
 
       if (widthDriven && (!heightDriven || Math.abs(dx) >= Math.abs(dy))) {
         next.height = Math.max(minSize, next.width / ratio);
-        if (handle.includes('n')) next.y = start.y + start.height - next.height;
+        if (handle.includes('n')) next.y = box.y + box.height - next.height;
       } else {
         next.width = Math.max(minSize, next.height * ratio);
-        if (handle.includes('w')) next.x = start.x + start.width - next.width;
+        if (handle.includes('w')) next.x = box.x + box.width - next.width;
       }
     }
 
-    updateInteriorDesign(interiorDrag.id, applyInteriorObjectBounds(start, next), { history: false });
+    updateInteriorDesign(interiorDrag.id, applyInteriorObjectBounds(start, next, box), { history: false });
   };
 
   const handleInteriorNumberChange = (field, value) => {
@@ -7283,11 +8189,13 @@ export default function App() {
     if (selectedInteriorDesignIds.length > 1 && ['x', 'y', 'width', 'height'].includes(field)) {
       const bounds = getInteriorSelectionBounds(interiorDesigns.filter(item => selectedInteriorDesignIds.includes(item.id)));
       const nextBounds = { ...bounds, [field]: field === 'width' || field === 'height' ? Math.max(10, rawNumber) : rawNumber };
+      if (interiorAspectLocked && field === 'width') nextBounds.height = Math.max(10, nextBounds.width * bounds.height / Math.max(0.0001, bounds.width));
+      if (interiorAspectLocked && field === 'height') nextBounds.width = Math.max(10, nextBounds.height * bounds.width / Math.max(0.0001, bounds.height));
       const scaleX = nextBounds.width / Math.max(0.0001, bounds.width);
       const scaleY = nextBounds.height / Math.max(0.0001, bounds.height);
       applyInteriorDesigns(prev => prev.map(item => {
         if (!selectedInteriorDesignIds.includes(item.id)) return item;
-        const itemBounds = getInteriorObjectBounds(item);
+        const itemBounds = getInteriorObjectDisplayBounds(item);
         return {
           ...item,
           ...applyInteriorObjectBounds(item, {
@@ -7295,7 +8203,7 @@ export default function App() {
             y: nextBounds.y + (itemBounds.y - bounds.y) * scaleY,
             width: itemBounds.width * scaleX,
             height: itemBounds.height * scaleY
-          })
+          }, itemBounds)
         };
       }));
       return;
@@ -7306,16 +8214,19 @@ export default function App() {
 
     const min = field === 'width' || field === 'height' ? 10 : -Infinity;
     const numericValue = Math.max(min, rawNumber);
-    const ratio = Math.max(0.0001, n(design.aspectRatio, getInteriorAspectRatio(design)));
-    const bounds = getInteriorObjectBounds(design);
+    if (interiorTypedLockRatioRef.current?.id !== design.id) {
+      interiorTypedLockRatioRef.current = { id: design.id, ratio: getInteriorLockRatio(design) };
+    }
+    const ratio = Math.max(0.0001, interiorTypedLockRatioRef.current.ratio);
+    const bounds = getInteriorObjectDisplayBounds(design);
     const isBoundsField = ['x', 'y', 'width', 'height'].includes(field);
 
-    if (design.aspectLocked && field === 'width') {
+    if (interiorAspectLocked && field === 'width') {
       updateInteriorDesign(design.id, applyInteriorObjectBounds(design, { ...bounds, width: numericValue, height: Math.max(10, numericValue / ratio) }));
       return;
     }
 
-    if (design.aspectLocked && field === 'height') {
+    if (interiorAspectLocked && field === 'height') {
       updateInteriorDesign(design.id, applyInteriorObjectBounds(design, { ...bounds, height: numericValue, width: Math.max(10, numericValue * ratio) }));
       return;
     }
@@ -7347,18 +8258,20 @@ export default function App() {
     }
 
     const min = field === 'width' || field === 'height' ? 10 : -Infinity;
-    const numericValue = Math.max(min, n(design[field], fallback));
-    const ratio = Math.max(0.0001, n(design.aspectRatio, getInteriorAspectRatio(design)));
-    const bounds = getInteriorObjectBounds(design);
+    const bounds = getInteriorObjectDisplayBounds(design);
     const isBoundsField = ['x', 'y', 'width', 'height'].includes(field);
+    const numericValue = Math.max(min, n(isBoundsField ? bounds[field] : design[field], fallback));
+    const typedRatio = interiorTypedLockRatioRef.current?.id === design.id ? interiorTypedLockRatioRef.current.ratio : null;
+    interiorTypedLockRatioRef.current = null;
+    const ratio = Math.max(0.0001, typedRatio ?? getInteriorLockRatio(design));
 
-    if (design.aspectLocked && field === 'width') {
+    if (interiorAspectLocked && field === 'width') {
       updateInteriorDesign(design.id, applyInteriorObjectBounds(design, { ...bounds, width: numericValue, height: Math.max(10, numericValue / ratio) }));
       clearInteriorDimensionDraft(field);
       return;
     }
 
-    if (design.aspectLocked && field === 'height') {
+    if (interiorAspectLocked && field === 'height') {
       updateInteriorDesign(design.id, applyInteriorObjectBounds(design, { ...bounds, height: numericValue, width: Math.max(10, numericValue * ratio) }));
       clearInteriorDimensionDraft(field);
       return;
@@ -7392,8 +8305,9 @@ export default function App() {
     applyInteriorDesigns(prev => prev.map(item => {
       if (!ids.includes(item.id)) return item;
 
-      const bounds = getInteriorObjectBounds(item);
-      const [cx, cy] = getInteriorTransformCenter(bounds);
+      // The item's pivot (base center) is what its own rotation/mirror flip happens about, so
+      // move that point around the group center and the item transforms rigidly as it looks.
+      const [cx, cy] = getInteriorTransformCenter(getInteriorObjectBounds(item));
       let nextCx = cx;
       let nextCy = cy;
 
@@ -7407,12 +8321,7 @@ export default function App() {
         nextCy = gcy + dx * sin + dy * cos;
       }
 
-      const moved = applyInteriorObjectBounds(item, {
-        x: nextCx - bounds.width / 2,
-        y: nextCy - bounds.height / 2,
-        width: bounds.width,
-        height: bounds.height
-      });
+      const moved = translateInteriorDesign(item, nextCx - cx, nextCy - cy);
 
       return {
         ...item,
@@ -7486,7 +8395,8 @@ export default function App() {
       startMouse: [point.x, point.y],
       startAngle: Math.atan2(point.y - cy, point.x - cx),
       startGroup: bounds,
-      startDesigns: selected.map(item => ({ ...item, ...getInteriorObjectBounds(item) }))
+      startDesigns: selected.map(item => ({ ...item, ...getInteriorObjectBounds(item) })),
+      startDisplayBounds: Object.fromEntries(selected.map(item => [item.id, getInteriorObjectDisplayBounds(item)]))
     });
   };
 
@@ -7546,6 +8456,7 @@ export default function App() {
     const applyModeSwitch = () => {
       clearMeasureTool();
       cancelInteriorShapeTool();
+      setInteriorAreaPick(null);
       setWorkspaceMode(mode);
     };
 
@@ -7563,6 +8474,12 @@ export default function App() {
 
     if (interiorDragStartSnapshotRef.current && !sameInteriorDesigns(interiorDragStartSnapshotRef.current, interiorDesignsRef.current)) {
       recordInteriorHistory(interiorDragStartSnapshotRef.current);
+      // A move/resize/rotate that ends over empty canvas fires a click there, which would otherwise
+      // deselect the item just edited. Skip that one click (cleared right after if no click follows).
+      if (interiorDrag) {
+        interiorSelectionJustFinishedRef.current = true;
+        setTimeout(() => { interiorSelectionJustFinishedRef.current = false; }, 0);
+      }
     }
     interiorDragStartSnapshotRef.current = null;
     setDraggingMeasurement(null);
@@ -8878,10 +9795,15 @@ export default function App() {
     };
 
     const half = strokeWidth / 2;
-    return [
-      ...runOffset(half),
-      ...runOffset(-half)
-    ].filter(path => path.length >= 3);
+    // Both offsets keep the source's winding, but the stroke's inner edge is a hole in the band it
+    // outlines: wind it the other way, or the nonzero hole test (analyzeInteriorContours) reads it
+    // as filled and a stroked ring exports as a solid disc.
+    const outer = runOffset(half).filter(path => path.length >= 3);
+    const outerSign = Math.sign(outer.reduce((sum, path) => sum + signedPolygonArea(path), 0)) || 1;
+    const inner = runOffset(-half)
+      .filter(path => path.length >= 3)
+      .map(path => (Math.sign(signedPolygonArea(path)) === outerSign ? [...path].reverse() : path));
+    return [...outer, ...inner];
   };
 
   const clipperScale = 1000;
@@ -9372,26 +10294,47 @@ export default function App() {
         signedArea: signedPolygonArea(contour.points)
       }))
       .filter(contour => contour.closed && contour.points.length >= 3)
-      .map(contour => ({ ...contour, area: Math.abs(contour.signedArea) }));
+      .map(contour => {
+        const xs = contour.points.map(point => point[0]);
+        const ys = contour.points.map(point => point[1]);
+        // Up to 24 evenly spaced vertices, used to test whether this contour lies inside another.
+        const step = Math.max(1, Math.floor(contour.points.length / 24));
+        return {
+          ...contour,
+          area: Math.abs(contour.signedArea),
+          box: { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) },
+          samplePoints: contour.points.filter((_, index) => index % step === 0)
+        };
+      });
+
+    // Is `inner` nested inside `outer`? Not from one representative point — a vertex average can
+    // land outside an irregular shape (an L, a spiral, a motif cut by the margin) and inside a
+    // neighbouring piece, which then misreads the shape as a hole and drops it from the cut. A real
+    // nesting has the inner contour's whole box inside the outer's and (nearly) all its vertices
+    // inside it; "most" rather than "all" tolerates a hole that touches its outer boundary, where
+    // point-in-polygon is unreliable.
+    const isNestedInside = (inner, outer) => {
+      const a = inner.box;
+      const b = outer.box;
+      if (a.minX < b.minX - 0.001 || a.maxX > b.maxX + 0.001 || a.minY < b.minY - 0.001 || a.maxY > b.maxY + 0.001) return false;
+      const inside = inner.samplePoints.filter(point => pointInPolygon(point, outer.points)).length;
+      return inside > inner.samplePoints.length / 2;
+    };
 
     return closedContours.map(contour => {
-      // The vertex average, not the first raw vertex — a hole subpath that touches/shares an edge
-      // with its enclosing boundary can have its first point sit right ON that boundary, where
-      // point-in-polygon tests are unreliable. The averaged point is far more likely to land
-      // safely inside the shape.
-      const samplePoint = contour.points.reduce(
-        (sum, point) => [sum[0] + point[0] / contour.points.length, sum[1] + point[1] / contour.points.length],
-        [0, 0]
-      );
       // Scoped to the SAME design: nesting is only meaningful within one piece of artwork's own
       // subpaths (its fill-rule holes). Comparing across different designs would misclassify an
       // ordinary shape placed on top of a larger unrelated one (e.g. a black logo on a white
       // panel) as a "hole" just because it happens to sit inside the panel's bounds.
+      // For imported SVGs it's narrowed further to the same SVG element (svgElementKey): separate
+      // elements are separate painted shapes, and a fill-rule hole only exists among one element's
+      // own subpaths (other designs leave it undefined, so this matches as before).
       const containingCandidates = closedContours.filter(candidate => (
         candidate !== contour
         && candidate.designId === contour.designId
+        && candidate.svgElementKey === contour.svgElementKey
         && candidate.area > contour.area
-        && pointInPolygon(samplePoint, candidate.points)
+        && isNestedInside(contour, candidate)
       ));
       const depth = containingCandidates.length;
 
@@ -9828,9 +10771,28 @@ export default function App() {
   };
 
   const confirmPatternAlongPath = (sourceId, edge) => {
-    const source = flattenInteriorDesigns(interiorDesignsRef.current).find(item => item.id === sourceId);
-    if (!source) return;
-    const bounds = getInteriorObjectBounds(source);
+    const found = interiorDesignsRef.current.find(item => item.id === sourceId)
+      || flattenInteriorDesigns(interiorDesignsRef.current).find(item => item.id === sourceId);
+    if (!found) return;
+    // A drawn shape (or group, bent/converted shape...) has no SVG markup of its own, so its cut
+    // outline — exactly as it looks, rotation and bends included — becomes the repeated motif.
+    let source = found;
+    let bounds = getInteriorObjectBounds(found);
+    if (!isImportedInteriorSvg(found)) {
+      const motif = buildSvgTextFromInteriorDesigns([found], { ignoreClips: true });
+      if (!motif) {
+        showInteriorPositionMessage('This shape has no closed outline to repeat.');
+        return;
+      }
+      bounds = { x: motif.bbox.minX, y: motif.bbox.minY, width: motif.width, height: motif.height };
+      source = {
+        ...found,
+        svgText: motif.svgText,
+        sourceBox: { x: 0, y: 0, width: motif.width, height: motif.height },
+        href: undefined,
+        lineThicken: 0
+      };
+    }
     const [sourceCx, sourceCy] = getInteriorTransformCenter(bounds);
     const patternDesign = {
       id: crypto.randomUUID(),
@@ -9869,18 +10831,13 @@ export default function App() {
   // own via the same point-handle system polygons already use. This is a one-way conversion —
   // once converted, the design is a plain point-based shape, not a re-editable link back to the
   // original vector markup.
-  const convertImportedSvgToEditablePoints = (design) => {
+  // With `withBendLine`, the converted shape keeps normal resize/rotate handles and starts with a
+  // flat (no-op) bend line — that's how "Add bend line" works on an imported SVG.
+  const convertImportedSvgToEditablePoints = (design, { withBendLine = false, followTop = false } = {}) => {
     if (!isImportedInteriorSvg(design)) return;
-    const bounds = getInteriorObjectBounds(design);
-    const sourceBox = design.sourceBox || getInlineSvgRenderData(design.svgText)?.rootBox || { width: bounds.width, height: bounds.height };
-    const thicken = n(design.lineThicken, 0);
-    const contours = thicken > 0
-      ? placeLocalSvgContours(
-        design,
-        getThickenedLocalSvgContours(design, ((bounds.width / (sourceBox.width || 1)) + (bounds.height / (sourceBox.height || 1))) / 2),
-        bounds
-      )
-      : getImportedSvgHitContours(design);
+    // The plain outlines; any Line thickness stays a live setting on the converted shape (applied
+    // after its bend / follow-top), instead of being baked into the points.
+    const contours = getImportedSvgHitContours(design);
 
     const cleanContours = contours
       .map(contour => ({ points: contour.points.map(point => [...point]), closed: contour.closed }))
@@ -9898,9 +10855,11 @@ export default function App() {
       rotation: 0,
       mirrorX: false,
       mirrorY: false,
-      pointEditMode: true,
-      bendPoints: null,
-      contours: cleanContours
+      pointEditMode: !(withBendLine || followTop),
+      bendPoints: withBendLine ? getDefaultBendPoints(getContoursBoundingBox(cleanContours)) : null,
+      contours: cleanContours,
+      lineThicken: n(design.lineThicken, 0),
+      ...(followTop ? getFollowTopFields(getContoursBoundingBox(cleanContours)) : {})
     };
     applyInteriorDesigns(
       prev => [...prev.filter(item => item.id !== design.id), editableDesign],
@@ -9968,13 +10927,119 @@ export default function App() {
     return { curvePoints, lengths, total };
   };
 
+  // ---- "Follow top curve": bend along the frame's own curved top ----
+  // A key that changes whenever the frame's top curve does (shape, size, rise, corner angle...).
+  const getTopArcCurveKey = (arc) => {
+    if (!arc) return 'none';
+    const length = arc.arcLength;
+    const a = arc.pointAt(length / 3, 0);
+    const b = arc.pointAt(length * 2 / 3, 0);
+    return [length, a[0], a[1], b[0], b[1], shearOffset].map(value => Number(value).toFixed(4)).join(',');
+  };
+
+  // The curve a "follow top" design bends along: the frame's real top arcs offset inward (parallel,
+  // same centres) to the design's centre line, over the stretch of the top the design sits under.
+  // The design keeps its own width measured along that centre line. Its vertical position sets the
+  // gap: gap = flat top edge − followTop.originY (so moving it up/down changes the gap and moving it
+  // sideways slides it along the curve).
+  // The open frame's curved top as points (board coords, ~1 mm apart), or null for a straight top.
+  const getCurrentTopCurvePoints = () => {
+    const arc = getActiveTopArcData();
+    if (!arc || arc.arcLength <= 0) return null;
+    const steps = Math.max(64, Math.ceil(arc.arcLength));
+    return Array.from({ length: steps + 1 }, (_, index) => (
+      transformPoint(arc.pointAt(arc.arcLength * index / steps, 0)).map(value => Math.round(value * 1000) / 1000)
+    ));
+  };
+
+  // A saved board's own curved top: stored with the board, or — for boards saved before that —
+  // read back from the clean panel outline it stored (its top edge, left to right).
+  const getSavedBoardTopCurve = (board) => {
+    if (board?.topCurve?.length >= 2) return board.topCurve;
+    const panels = (board?.cleanPanelPolygons || []).filter(panel => panel.length > 4);
+    if (!panels.length) return null;
+    // A clean panel is [...top edge left→right, bottom right, bottom left]; a split frame has two.
+    const top = panels
+      .map(panel => panel.slice(0, -2))
+      .sort((a, b) => a[0][0] - b[0][0])
+      .flat();
+    return top.length >= 2 ? top : null;
+  };
+
+  // What a "follow top" item's shape depends on besides its own data: the curve it follows.
+  const getFollowTopFrameKey = (design) => {
+    const curve = design?.__boardTopCurve;
+    if (curve) return `board:${curve.length}:${curve[0]}:${curve[curve.length - 1]}:${curve[Math.floor(curve.length / 2)]}`;
+    return getTopArcCurveKey(getActiveTopArcData());
+  };
+
+  // The followed curve offset `depth` mm inward (parallel), as a dense polyline in board coords.
+  // Uses the board's own stored curve when the item comes from a saved board being exported
+  // (__boardTopCurve), else the open frame's exact arcs.
+  const getFollowTopOffsetLine = (design, depth) => {
+    const boardCurve = design?.__boardTopCurve;
+    if (boardCurve) {
+      const lengths = getPathCumulativeLengths(boardCurve);
+      const total = lengths[lengths.length - 1];
+      if (!(total > 0)) return null;
+      const steps = Math.max(64, Math.ceil(total));
+      return Array.from({ length: steps + 1 }, (_, index) => {
+        const { x, y, angle } = pointAndAngleAtLength(boardCurve, lengths, total * index / steps);
+        // Inward = to the right of the left→right direction (down, into the panel).
+        return [x - Math.sin(angle) * depth, y + Math.cos(angle) * depth];
+      });
+    }
+    const arc = getActiveTopArcData();
+    if (!arc || arc.arcLength <= 0) return null;
+    // Sampled every ~1 mm: on these radii the chord error is far below a laser's kerf.
+    const steps = Math.max(64, Math.ceil(arc.arcLength));
+    return Array.from({ length: steps + 1 }, (_, index) => transformPoint(arc.pointAt(arc.arcLength * index / steps, -depth)));
+  };
+
+  const getFollowTopCurve = (design, bbox) => {
+    if (!design?.followTop) return null;
+    if (design.__boardTopCurve ? design.__boardTopCurve.length < 2 : !getActiveTopArcData()) return null;
+    const width = Math.max(0.0001, bbox.maxX - bbox.minX);
+    const height = bbox.maxY - bbox.minY;
+    const gap = bbox.minY - n(design.followTop.originY, bbox.minY);
+    const depth = gap + height / 2;
+    const centerX = (bbox.minX + bbox.maxX) / 2;
+    const key = `${getFollowTopFrameKey(design)}|${width.toFixed(4)}|${depth.toFixed(4)}|${centerX.toFixed(4)}`;
+    const cached = followTopCurveCache.get(key);
+    if (cached) return cached;
+
+    const line = getFollowTopOffsetLine(design, depth);
+    if (!line) return null;
+    const lineLengths = getPathCumulativeLengths(line);
+    const lineTotal = lineLengths[lineLengths.length - 1];
+    let nearestIndex = 0;
+    line.forEach((point, index) => {
+      if (Math.abs(point[0] - centerX) < Math.abs(line[nearestIndex][0] - centerX)) nearestIndex = index;
+    });
+    const span = Math.min(width, lineTotal);
+    const start = clamp(lineLengths[nearestIndex] - span / 2, 0, lineTotal - span);
+    const count = Math.max(8, Math.ceil(span));
+    const curvePoints = Array.from({ length: count + 1 }, (_, index) => {
+      const { x, y } = pointAndAngleAtLength(line, lineLengths, start + span * index / count);
+      return [x, y];
+    });
+    const lengths = getPathCumulativeLengths(curvePoints);
+    const result = { curvePoints, lengths, total: lengths[lengths.length - 1], key };
+    if (followTopCurveCache.size > 300) followTopCurveCache.clear();
+    followTopCurveCache.set(key, result);
+    return result;
+  };
+
+  // The curve a bent design follows: the frame's top for "follow top" designs, else its bend line.
+  const getDesignBendCurve = (design, bbox) => getFollowTopCurve(design, bbox) || getBendCurveSamples(design?.bendPoints);
+
   // Warps `points` (absolute mm coords) so their position along `bbox`'s width maps onto the same
   // fraction of the way along the bend curve, offset perpendicular to the curve's local tangent by
   // however far each point originally sat above/below the bend line's own (flat) starting height —
   // the same "position along the shape's width → position along a path, offset by depth" technique
   // Pattern-along-path already uses to place instances along an arbitrary picked edge.
-  const bendPointsAlongCurve = (points, bendPoints, bbox, baselineY) => {
-    const curve = getBendCurveSamples(bendPoints);
+  const bendPointsAlongCurve = (points, design, bbox, baselineY) => {
+    const curve = getDesignBendCurve(design, bbox);
     if (!curve || curve.total <= 0.0001) return points;
     const { curvePoints, lengths, total } = curve;
     const width = Math.max(0.0001, bbox.maxX - bbox.minX);
@@ -9995,13 +11060,23 @@ export default function App() {
   const getBentContours = (design) => {
     const contours = design.contours || [];
     if (!design.bendPoints) return contours;
+    // Bending thousands of points is costly and a render asks for it several times (drawing,
+    // selection box, hit test, snapping), so cache per contours + bend points (both replaced, never
+    // mutated, on every edit).
     const bbox = getContoursBoundingBox(contours);
     if (!bbox) return contours;
+    // A "follow top" design also depends on the frame's curve, so that's part of the cache key.
+    const curveKey = design.followTop ? (getFollowTopCurve(design, bbox)?.key || '') : '';
+    const cached = bentContoursCache.get(contours);
+    if (cached && cached.bendPoints === design.bendPoints && cached.curveKey === curveKey) return cached.result;
     const baselineY = (bbox.minY + bbox.maxY) / 2;
-    return contours.map(contour => ({
+    const result = contours.map(contour => ({
       ...contour,
-      points: bendPointsAlongCurve(contour.points, design.bendPoints, bbox, baselineY)
+      // Long straight edges get extra points so they follow the curve instead of cutting across it.
+      points: bendPointsAlongCurve(subdivideContourForBend(contour.points, contour.closed !== false), design, bbox, baselineY)
     }));
+    bentContoursCache.set(contours, { bendPoints: design.bendPoints, curveKey, result });
+    return result;
   };
 
   // Flattens every descendant of a group (recursing through nested groups via the existing
@@ -10041,7 +11116,7 @@ export default function App() {
     const baselineY = (bbox.minY + bbox.maxY) / 2;
     return flatContours.map(contour => ({
       ...contour,
-      points: bendPointsAlongCurve(contour.points, design.bendPoints, bbox, baselineY)
+      points: bendPointsAlongCurve(subdivideContourForBend(contour.points, contour.closed !== false), design, bbox, baselineY)
     }));
   };
 
@@ -10108,7 +11183,7 @@ export default function App() {
     const baselineY = (bbox.minY + bbox.maxY) / 2;
     return flatContours.map(contour => ({
       ...contour,
-      points: bendPointsAlongCurve(contour.points, design.bendPoints, bbox, baselineY)
+      points: bendPointsAlongCurve(subdivideContourForBend(contour.points, contour.closed !== false), design, bbox, baselineY)
     }));
   };
 
@@ -10118,18 +11193,75 @@ export default function App() {
   // (not just hides the handles) since there's no separate "frozen bend" state to preserve here.
   const toggleInteriorBendLine = (design) => {
     if (design.bendPoints) {
-      updateInteriorDesign(design.id, { bendPoints: null });
+      updateInteriorDesign(design.id, { bendPoints: null, followTop: null });
       return;
     }
-    const bbox = isInteriorGroup(design)
+    // An imported SVG is raw vector markup with no points to bend: convert it to a point shape first.
+    if (isImportedInteriorSvg(design)) {
+      convertImportedSvgToEditablePoints(design, { withBendLine: true });
+      return;
+    }
+    const bbox = getInteriorFlatBendBBox(design);
+    if (!bbox) return;
+    updateInteriorDesign(design.id, { bendPoints: getDefaultBendPoints(bbox) });
+  };
+
+  // The design's unbent outline box — what a bend (or "follow top") maps along its curve.
+  const getInteriorFlatBendBBox = (design) => (
+    isInteriorGroup(design)
       ? getContoursBoundingBox(getFlattenedGroupContours(design))
       : design.kind === 'patternAlongPath'
         ? getContoursBoundingBox(getFlattenedPatternContours(design))
         : design.kind === 'editableSvg'
           ? getContoursBoundingBox(design.contours || [])
-          : getContoursBoundingBox(getInteriorShapeRawContours(design).map(points => ({ points })));
+          : getContoursBoundingBox(getInteriorShapeRawContours(design).map(points => ({ points })))
+  );
+
+  // The frame's top edge height straight above `x` (panel coords → board coords).
+  const getFrameTopYAtX = (x) => {
+    const arc = getActiveTopArcData();
+    if (!arc) return null;
+    return transformPoint(arc.pointAt(getArcSAtX(arc, x), 0))[1];
+  };
+
+  // The "follow top" fields for a design whose flat outline is `bbox`: keeps its current gap below
+  // the curve (measured straight down from the curve at its centre; 0 if it pokes above it).
+  const getFollowTopFields = (bbox) => {
+    const topY = getFrameTopYAtX((bbox.minX + bbox.maxX) / 2);
+    const gap = topY === null ? 0 : Math.max(0, bbox.minY - topY);
+    return { bendPoints: getDefaultBendPoints(bbox), followTop: { originY: bbox.minY - gap } };
+  };
+
+  // "Follow top curve": bends the design along the frame's own curved top (exact arcs, parallel).
+  const followInteriorDesignToTopCurve = (design) => {
+    if (!design) return;
+    if (!getActiveTopArcData()) {
+      showInteriorPositionMessage('The frame has a straight top — pick a curved top in Frame mode first.');
+      return;
+    }
+    if (n(design.rotation, 0) !== 0 || design.mirrorX || design.mirrorY) {
+      showInteriorPositionMessage('Set rotation to 0 and turn off mirroring first, then follow the top curve.');
+      return;
+    }
+    if (isImportedInteriorSvg(design)) {
+      convertImportedSvgToEditablePoints(design, { followTop: true });
+      return;
+    }
+    const bbox = getInteriorFlatBendBBox(design);
     if (!bbox) return;
-    updateInteriorDesign(design.id, { bendPoints: getDefaultBendPoints(bbox) });
+    updateInteriorDesign(design.id, getFollowTopFields(bbox));
+  };
+
+  const getInteriorFollowTopGap = (design) => {
+    if (!design?.followTop) return null;
+    const bbox = getInteriorFlatBendBBox(design);
+    return bbox ? bbox.minY - n(design.followTop.originY, bbox.minY) : null;
+  };
+
+  const setInteriorFollowTopGap = (design, gap) => {
+    const bbox = design?.followTop ? getInteriorFlatBendBBox(design) : null;
+    if (!bbox || !Number.isFinite(gap)) return;
+    updateInteriorDesign(design.id, { followTop: { ...design.followTop, originY: bbox.minY - Math.max(0, gap) } });
   };
 
   // Inserts one more draggable control point into the bend line, for finer control than the
@@ -10162,6 +11294,25 @@ export default function App() {
     const points = design.bendPoints;
     if (!points || points.length <= 3 || index <= 0 || index >= points.length - 1) return;
     updateInteriorDesign(design.id, { bendPoints: points.filter((_, i) => i !== index) });
+  };
+
+  // Replaces the bend line's control points with `count` points spread evenly (by length) along the
+  // current curve, so the shape keeps its bend while getting as many handles as asked for.
+  const MAX_INTERIOR_BEND_POINTS = 50;
+  const setInteriorBendPointCount = (design, count) => {
+    const points = design.bendPoints;
+    const nextCount = Math.round(clamp(n(count, 3), 3, MAX_INTERIOR_BEND_POINTS));
+    if (!points || nextCount === points.length) return;
+    const curve = getBendCurveSamples(points);
+    if (!curve || curve.total <= 0.0001) return;
+    const nextPoints = Array.from({ length: nextCount }, (_, index) => {
+      const { x, y } = pointAndAngleAtLength(curve.curvePoints, curve.lengths, curve.total * index / (nextCount - 1));
+      return [x, y];
+    });
+    // Keep the ends exactly where they were.
+    nextPoints[0] = [...points[0]];
+    nextPoints[nextCount - 1] = [...points[points.length - 1]];
+    updateInteriorDesign(design.id, { bendPoints: nextPoints });
   };
 
   // When "alternate" is on, every other instance is mirrored (1 normal, 1 mirrored, ...),
@@ -10208,13 +11359,25 @@ export default function App() {
   // design id, keyed on the design's own serialized fields — any real change (move/resize/edit)
   // naturally busts the cache, so this only skips truly redundant recomputation.
   const getInteriorShapeContours = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => {
-    const cacheKey = design?.id ? `${JSON.stringify(design)}::${chordTarget}` : null;
+    // A "follow top" shape also depends on the frame's curve, which isn't part of the design data.
+    const frameKey = design?.followTop ? getFollowTopFrameKey(design) : '';
+    // Fast path on the (never-mutated) item object, skipping the JSON key below.
+    const byObject = design && typeof design === 'object' ? interiorShapeContoursObjectCache.get(design) : null;
+    const objectEntry = byObject?.[chordTarget];
+    if (objectEntry && objectEntry.frameKey === frameKey) return objectEntry.contours;
+    const cacheKey = design?.id ? `${JSON.stringify(design)}::${chordTarget}::${frameKey}` : null;
+    let contours = null;
     if (cacheKey) {
       const cached = interiorShapeContoursCacheRef.current.get(design.id);
-      if (cached && cached.key === cacheKey) return cached.contours;
+      if (cached && cached.key === cacheKey) contours = cached.contours;
     }
-    const contours = computeInteriorShapeContoursUncached(design, chordTarget);
-    if (cacheKey) interiorShapeContoursCacheRef.current.set(design.id, { key: cacheKey, contours });
+    if (!contours) {
+      contours = computeInteriorShapeContoursUncached(design, chordTarget);
+      if (cacheKey) interiorShapeContoursCacheRef.current.set(design.id, { key: cacheKey, contours });
+    }
+    if (design && typeof design === 'object') {
+      interiorShapeContoursObjectCache.set(design, { ...(byObject || {}), [chordTarget]: { frameKey, contours } });
+    }
     return contours;
   };
 
@@ -10295,6 +11458,32 @@ export default function App() {
     return result;
   };
 
+  // Adds points along edges longer than `maxSegmentLength` (open or closed contours) so a bend can
+  // curve them; already-dense outlines (most SVG artwork) are returned untouched.
+  const subdivideContourForBend = (points, closed = true, maxSegmentLength = 4) => {
+    if (!points || points.length < 2) return points;
+    const segmentCount = closed ? points.length : points.length - 1;
+    let needsWork = false;
+    for (let i = 0; i < segmentCount && !needsWork; i++) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      needsWork = Math.hypot(b[0] - a[0], b[1] - a[1]) > maxSegmentLength;
+    }
+    if (!needsWork) return points;
+    const result = [];
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      result.push(a);
+      if (i >= segmentCount) continue;
+      const b = points[(i + 1) % points.length];
+      const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / maxSegmentLength);
+      for (let step = 1; step < steps; step++) {
+        result.push([a[0] + (b[0] - a[0]) * step / steps, a[1] + (b[1] - a[1]) * step / steps]);
+      }
+    }
+    return result;
+  };
+
   // Warps a simple drawn shape's raw contours along its own bend line, the same "position along
   // width -> position along curve" technique group/editableSvg bending already uses — just derived
   // straight from this shape's own point arrays instead of a stored contours field.
@@ -10307,7 +11496,7 @@ export default function App() {
     const ys = allPoints.map(point => point[1]);
     const bbox = { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) };
     const baselineY = (bbox.minY + bbox.maxY) / 2;
-    return subdivided.map(points => bendPointsAlongCurve(points, design.bendPoints, bbox, baselineY));
+    return subdivided.map(points => bendPointsAlongCurve(points, design, bbox, baselineY));
   };
 
   const getBentInteriorShapeRawContours = (design, chordTarget = PREVIEW_CURVE_CHORD_MM) => (
@@ -10354,6 +11543,28 @@ export default function App() {
     flattenInteriorDesignsForExport(sourceDesigns).forEach((design, designIndex) => {
       if (design.exportable === false && design.kind !== 'text') {
         skipped.push(design.name);
+        return;
+      }
+
+      // Line thickness: the item's whole finished shape, grown/thinned, then clipped like any item.
+      const thickenedPaths = getInteriorLineThickenClippedPaths(design, clipOptions);
+      if (thickenedPaths) {
+        thickenedPaths.map(fromClipperPath).forEach(points => {
+          if (points.length < 3) return;
+          contours.push({
+            points,
+            closed: true,
+            source: 'fill',
+            // A clean outer/hole set, so nesting parity (even-odd) decides holes correctly.
+            fillRule: 'evenodd',
+            layer: `SHAPE_${designIndex + 1}`,
+            designId: design.id,
+            designName: design.name,
+            materialColor: design.color || 'white',
+            zIndex: designIndex,
+            contourOrder: contours.length
+          });
+        });
         return;
       }
 
@@ -10536,6 +11747,12 @@ export default function App() {
       const layer = `DESIGN_${designIndex + 1}`;
       const cssRules = parseSvgCssRules(svg);
 
+      // Which SVG element the contours being added come from (set by `walk` before each element):
+      // a fill-rule hole only exists among ONE element's own subpaths — a separate element (e.g. a
+      // star painted inside a ring's opening) is a shape of its own, never a hole in another.
+      let svgElementCounter = 0;
+      let currentSvgElement = 0;
+
       const addContour = (points, closed = true, source = 'fill', fillRule = 'nonzero') => {
         if (points.length < 2) return;
         const placed = cleanDxfPoints(points.map(placePoint), closed);
@@ -10556,7 +11773,10 @@ export default function App() {
             designName: design.name,
             materialColor: design.color || 'white',
             zIndex: designIndex,
-            contourOrder: contours.length
+            contourOrder: contours.length,
+            // A stroke's outline is kept apart from its own fill too: the ring a stroke makes
+            // around a filled shape isn't a hole in that fill.
+            svgElementKey: `${currentSvgElement}:${source === 'fill' ? 'fill' : 'stroke'}`
           });
         });
       };
@@ -10582,6 +11802,10 @@ export default function App() {
           }
           return;
         }
+
+        // This element's own contours are added below, before its children are walked.
+        svgElementCounter += 1;
+        currentSvgElement = svgElementCounter;
 
         const fillBlack = hasBlackFill(style, tag);
         const knockoutFill = hasWhiteKnockoutFill(style, tag);
@@ -10850,7 +12074,15 @@ export default function App() {
   );
 
   const buildSavedInteriorBoardExportData = (board) => {
-    const sourceDesigns = getSavedInteriorBoardExportItems(board);
+    // "Follow top curve" items follow THIS board's curved top, not whichever frame is open.
+    // (An empty curve = this board has a straight top, so nothing follows a curve.)
+    const topCurve = getSavedBoardTopCurve(board) || [];
+    const withBoardCurve = (design) => ({
+      ...design,
+      __boardTopCurve: topCurve,
+      ...(isInteriorGroup(design) ? { children: (design.children || []).map(withBoardCurve) } : {})
+    });
+    const sourceDesigns = getSavedInteriorBoardExportItems(board).map(withBoardCurve);
     const settings = board.settings || {};
     const savedClipEnabled = settings.interiorClipEnabled ?? interiorClipEnabled;
     const savedMarginBoundarySets = savedClipEnabled
@@ -11214,7 +12446,7 @@ export default function App() {
   const selectedInteriorDesignItems = interiorDesigns.filter(design => selectedInteriorDesignIds.includes(design.id));
   const selectedInteriorBounds = selectedInteriorDesignItems.length > 1
     ? getInteriorSelectionBounds(selectedInteriorDesignItems)
-    : selectedInteriorDesign ? getInteriorObjectBounds(selectedInteriorDesign) : null;
+    : selectedInteriorDesign ? getInteriorObjectDisplayBounds(selectedInteriorDesign) : null;
   const interiorPanelReferences = getInteriorPanelReferences();
   const interiorDraftBounds = getInteriorDraftBounds(interiorShapeDraft);
   const interiorExportData = useMemo(
@@ -11232,7 +12464,15 @@ export default function App() {
   };
 
   const getBoundsFromPointSets = (sets) => {
-    const points = sets.flat().filter(point => point && Number.isFinite(point[0]) && Number.isFinite(point[1]));
+    // Accepts a list of point sets OR a plain list of points (some callers pass the latter);
+    // a single .flat() on plain points would turn them into bare numbers and drop them all.
+    const points = [];
+    const collect = (entry) => {
+      if (!Array.isArray(entry)) return;
+      if (Number.isFinite(entry[0]) && Number.isFinite(entry[1])) { points.push(entry); return; }
+      entry.forEach(collect);
+    };
+    collect(sets);
     if (!points.length) return { x: 0, y: 0, width: 1, height: 1 };
 
     const xs = points.map(point => point[0]);
@@ -11495,17 +12735,31 @@ export default function App() {
     return cleaned.length >= 2 ? cleaned : [[bounds.x, bounds.y], [bounds.x + bounds.width, bounds.y]];
   };
 
+  // Offsetting the outline (Clipper) is costly and the result only depends on the panel's outline,
+  // frame thickness and ear offset — not on where the panel is — so it's cached per outline.
   const getPresentationOuterFrameRings = (item) => {
     if (isPresentationImageItem(item)) return [];
     const thickness = getPresentationOuterFrameThickness(item);
     if (thickness <= 0) return [];
-
     const framePanels = item.outerFrameCleanPolygons?.length
       ? item.outerFrameCleanPolygons
       : item.cleanPanelPolygons?.length
         ? item.cleanPanelPolygons
         : item.panelPolygons || [];
     const earOffset = Math.max(0, n(item.outerFrameEarOffset, 10));
+    const cached = presentationOuterRingsCache.get(framePanels);
+    if (cached && cached.thickness === thickness && cached.earOffset === earOffset
+      && cached.split === (item.hasPanelSplitSnapshot ? item.splitFillSnapshot : null)) {
+      return cached.rings;
+    }
+    const rings = computePresentationOuterFrameRings(item, framePanels, thickness, earOffset);
+    presentationOuterRingsCache.set(framePanels, {
+      thickness, earOffset, split: item.hasPanelSplitSnapshot ? item.splitFillSnapshot : null, rings
+    });
+    return rings;
+  };
+
+  const computePresentationOuterFrameRings = (item, framePanels, thickness, earOffset) => {
     const rings = framePanels.flatMap((framePanel) => {
       const innerPaths = offsetPolygonOutward(framePanel, earOffset);
       const outerPaths = offsetPolygonOutward(framePanel, earOffset + thickness);
@@ -12183,6 +13437,22 @@ export default function App() {
     points.map(([x, y], index) => `${index === 0 ? 'M' : 'L'} ${x * scale} ${y * scale}`).join(' ') + ' Z'
   );
 
+  // A panel's many polygons (often hundreds of white cut-outs) as ONE path, built once and reused:
+  // drawing them as separate elements meant React rebuilt and compared every one of them on every
+  // mouse move. Each polygon is wound the same way, so the nonzero fill paints exactly what the
+  // separate filled polygons did (their union).
+  const getPresentationPolygonsPathD = (polygons) => {
+    if (!polygons?.length) return '';
+    const cached = presentationPolygonsPathCache.get(polygons);
+    if (cached && cached.scale === scale) return cached.d;
+    const d = polygons
+      .filter(points => points?.length >= 3)
+      .map(points => presentationPolygonPath(signedPolygonArea(points) < 0 ? [...points].reverse() : points))
+      .join(' ');
+    presentationPolygonsPathCache.set(polygons, { scale, d });
+    return d;
+  };
+
   const renderPresentationItemArtwork = (item) => (
     <g transform={presentationItemTransform(item)}>
       {isPresentationImageItem(item) && (
@@ -12212,12 +13482,12 @@ export default function App() {
           />
         )
       ))}
-      {getPresentationBodyPolygons(item).map((points, index) => (
-        <polygon key={`panel-${item.id}-${index}`} points={polygonPoints(points)} fill={item.tint || '#000000'} />
-      ))}
-      {(item.whitePolygons || []).map((points, index) => (
-        <polygon key={`white-${item.id}-${index}`} points={polygonPoints(points)} fill="#ffffff" />
-      ))}
+      {getPresentationBodyPolygons(item).length > 0 && (
+        <path d={getPresentationPolygonsPathD(getPresentationBodyPolygons(item))} fill={item.tint || '#000000'} fillRule="nonzero" />
+      )}
+      {(item.whitePolygons || []).length > 0 && (
+        <path d={getPresentationPolygonsPathD(item.whitePolygons)} fill="#ffffff" fillRule="nonzero" />
+      )}
     </g>
   );
 
@@ -12267,7 +13537,9 @@ export default function App() {
       return `<g transform="${transform}">${outerFrame}${panels}${whites}</g>`;
     }).join('');
 
-    return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${roundDXF(bounds.x)} ${roundDXF(bounds.y)} ${roundDXF(bounds.width)} ${roundDXF(bounds.height)}"><rect x="${roundDXF(bounds.x)}" y="${roundDXF(bounds.y)}" width="${roundDXF(bounds.width)}" height="${roundDXF(bounds.height)}" fill="#ffffff"/>${artwork}</svg>`;
+    // width/height make it draw at the right proportions when loaded as an image (PNG/PDF export);
+    // without them the browser falls back to a default 300×150 box.
+    return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${roundDXF(bounds.width)}" height="${roundDXF(bounds.height)}" viewBox="${roundDXF(bounds.x)} ${roundDXF(bounds.y)} ${roundDXF(bounds.width)} ${roundDXF(bounds.height)}"><rect x="${roundDXF(bounds.x)}" y="${roundDXF(bounds.y)}" width="${roundDXF(bounds.width)}" height="${roundDXF(bounds.height)}" fill="#ffffff"/>${artwork}</svg>`;
   };
 
   const downloadTextFile = (content, filename, type) => {
@@ -12318,12 +13590,280 @@ export default function App() {
     image.src = url;
   };
 
-  const exportPresentationPdf = () => {
-    const markup = buildPresentationSvgMarkup();
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) return;
-    printWindow.document.write(`<html><head><title>Presentation PDF</title><style>body{margin:0;background:#fff}svg{width:100vw;height:100vh;display:block}</style></head><body>${markup}<script>window.onload=()=>window.print()</script></body></html>`);
-    printWindow.document.close();
+  // ---- Presentation PDF ----
+  // Page 1: the whole presentation (everything in the workspace, wherever it is), as large as it
+  // fits on A4. Then one A4 page per panel (saved board) — only the panel, no decorations — with
+  // its overall width and height dimensioned in mm. Pages are rendered at PDF_DPI and stored
+  // losslessly (Flate), so fine cut lines stay crisp; the PDF file is assembled right here.
+  const PDF_A4_MM = { w: 210, h: 297 };
+  const PDF_DPI = 200;
+  const PDF_MM_TO_PT = 72 / 25.4;
+
+  // An SVG drawn onto a canvas can't load external images, so inline them as data URLs first.
+  const inlineSvgMarkupImages = async (markup) => {
+    const urls = [...new Set([...markup.matchAll(/href="([^"]+)"/g)].map(match => match[1]).filter(url => !url.startsWith('data:')))];
+    let result = markup;
+    for (const url of urls) {
+      try {
+        const blob = await (await fetch(url)).blob();
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        result = result.split(`"${url}"`).join(`"${dataUrl}"`);
+      } catch {
+        // Leave it; that one image just won't appear.
+      }
+    }
+    return result;
+  };
+
+  const loadSvgMarkupAsImage = (markup) => new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml' }));
+    const image = new window.Image();
+    image.onload = () => { URL.revokeObjectURL(url); resolve(image); };
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not draw the page')); };
+    image.src = url;
+  });
+
+  const createPdfPageCanvas = (landscape) => {
+    const widthMm = landscape ? PDF_A4_MM.h : PDF_A4_MM.w;
+    const heightMm = landscape ? PDF_A4_MM.w : PDF_A4_MM.h;
+    const pxPerMm = PDF_DPI / 25.4;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(widthMm * pxPerMm);
+    canvas.height = Math.round(heightMm * pxPerMm);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return { canvas, ctx, widthMm, heightMm, pxPerMm };
+  };
+
+  // Fits a box of the given aspect into an area, centred; returns the drawn rectangle.
+  const fitRectInto = (contentW, contentH, area) => {
+    const s = Math.min(area.w / Math.max(0.0001, contentW), area.h / Math.max(0.0001, contentH));
+    const w = contentW * s;
+    const h = contentH * s;
+    return { x: area.x + (area.w - w) / 2, y: area.y + (area.h - h) / 2, w, h, s };
+  };
+
+  // Just one panel (saved board), unrotated, in its own millimetres — no decorations.
+  const buildPresentationPanelOnlySvg = (item) => {
+    const outerFrame = getPresentationOuterFrameRings(item)
+      .map(ring => ring.solid
+        ? `<polygon points="${presentationPolygonPointsRaw(ring.solid)}" fill="#000000"/>`
+        : `<path d="${presentationPolygonPathRaw(ring.outer)} ${presentationPolygonPathRaw(ring.inner)}" fill="#000000" fill-rule="evenodd"/>`)
+      .join('');
+    const panels = getPresentationBodyPolygons(item).map(points => `<polygon points="${presentationPolygonPointsRaw(points)}" fill="${item.tint || '#000000'}"/>`).join('');
+    const whites = (item.whitePolygons || []).map(points => `<polygon points="${presentationPolygonPointsRaw(points)}" fill="#ffffff"/>`).join('');
+    const drawnSets = [
+      ...(item.panelPolygons || []),
+      ...getPresentationOuterFrameRings(item).map(ring => ring.solid || ring.outer)
+    ].filter(points => points?.length);
+    const box = getBoundsFromPointSets(drawnSets.length ? drawnSets : [[[item.bounds.x, item.bounds.y], [item.bounds.x + item.bounds.width, item.bounds.y + item.bounds.height]]]);
+    const markup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${roundDXF(box.x)} ${roundDXF(box.y)} ${roundDXF(box.width)} ${roundDXF(box.height)}" width="${roundDXF(box.width)}" height="${roundDXF(box.height)}">${outerFrame}${panels}${whites}</svg>`;
+    // The panel's own size: its cut outline (with ears), which is what gets dimensioned.
+    const panelBox = getBoundsFromPointSets((item.panelPolygons || []).length ? item.panelPolygons : drawnSets);
+    return { markup, box, panelBox };
+  };
+
+  // A dimension line with end ticks/arrows and a centred mm label, in canvas pixels.
+  const drawPdfDimension = (ctx, from, to, label, pxPerMm, side) => {
+    const [x1, y1] = from;
+    const [x2, y2] = to;
+    const angle = Math.atan2(y2 - y1, x2 - x1);
+    const arrow = 2.6 * pxPerMm;
+    ctx.save();
+    ctx.strokeStyle = '#1e293b';
+    ctx.fillStyle = '#1e293b';
+    ctx.lineWidth = Math.max(1, 0.25 * pxPerMm);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    [[x1, y1, angle], [x2, y2, angle + Math.PI]].forEach(([x, y, a]) => {
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(a + 0.35) * arrow, y + Math.sin(a + 0.35) * arrow);
+      ctx.lineTo(x + Math.cos(a - 0.35) * arrow, y + Math.sin(a - 0.35) * arrow);
+      ctx.closePath();
+      ctx.fill();
+    });
+    const midX = (x1 + x2) / 2;
+    const midY = (y1 + y2) / 2;
+    ctx.translate(midX, midY);
+    if (side === 'left') ctx.rotate(-Math.PI / 2);
+    ctx.font = `600 ${Math.round(3.6 * pxPerMm)}px system-ui, Segoe UI, Arial, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const textWidth = ctx.measureText(label).width;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-textWidth / 2 - 1.5 * pxPerMm, -2.6 * pxPerMm, textWidth + 3 * pxPerMm, 5.2 * pxPerMm);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  };
+
+  const drawPdfExtensionLine = (ctx, from, to, pxPerMm) => {
+    ctx.save();
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = Math.max(1, 0.18 * pxPerMm);
+    ctx.beginPath();
+    ctx.moveTo(...from);
+    ctx.lineTo(...to);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const formatPdfMm = (value) => `${(Math.round(value * 10) / 10).toLocaleString('en-US', { maximumFractionDigits: 1 })} mm`;
+
+  const renderPresentationOverviewPage = async () => {
+    const bounds = getPresentationExportBounds();
+    const markup = await inlineSvgMarkupImages(buildPresentationSvgMarkup());
+    const image = await loadSvgMarkupAsImage(markup);
+    const page = createPdfPageCanvas(bounds.width >= bounds.height);
+    const margin = 10 * page.pxPerMm;
+    const rect = fitRectInto(bounds.width, bounds.height, { x: margin, y: margin, w: page.canvas.width - margin * 2, h: page.canvas.height - margin * 2 });
+    page.ctx.drawImage(image, rect.x, rect.y, rect.w, rect.h);
+    return page;
+  };
+
+  const renderPresentationPanelPage = async (item, index) => {
+    const { markup, box, panelBox } = buildPresentationPanelOnlySvg(item);
+    const image = await loadSvgMarkupAsImage(markup);
+    // Leave room for the title (top) and the dimension lines (left and bottom).
+    const titleMm = 16;
+    const dimMm = 20;
+    const marginMm = 10;
+    const landscape = (box.width + dimMm) >= (box.height + dimMm + titleMm);
+    const page = createPdfPageCanvas(landscape);
+    const { ctx, pxPerMm } = page;
+    const area = {
+      x: (marginMm + dimMm) * pxPerMm,
+      y: (marginMm + titleMm) * pxPerMm,
+      w: page.canvas.width - (marginMm * 2 + dimMm) * pxPerMm,
+      h: page.canvas.height - (marginMm * 2 + titleMm + dimMm) * pxPerMm
+    };
+    const rect = fitRectInto(box.width, box.height, area);
+    ctx.drawImage(image, rect.x, rect.y, rect.w, rect.h);
+
+    // Board mm -> page px.
+    const toPage = ([x, y]) => [rect.x + (x - box.x) * rect.s, rect.y + (y - box.y) * rect.s];
+    const left = toPage([panelBox.x, panelBox.y])[0];
+    const right = toPage([panelBox.x + panelBox.width, panelBox.y])[0];
+    const top = toPage([panelBox.x, panelBox.y])[1];
+    const bottom = toPage([panelBox.x, panelBox.y + panelBox.height])[1];
+    const gap = 3 * pxPerMm;
+    const dimOffset = 9 * pxPerMm;
+
+    // Width, under the panel.
+    const dimY = Math.max(bottom, rect.y + rect.h) + dimOffset;
+    drawPdfExtensionLine(ctx, [left, bottom + gap], [left, dimY + gap], pxPerMm);
+    drawPdfExtensionLine(ctx, [right, bottom + gap], [right, dimY + gap], pxPerMm);
+    drawPdfDimension(ctx, [left, dimY], [right, dimY], formatPdfMm(panelBox.width), pxPerMm, 'bottom');
+    // Height, left of the panel.
+    const dimX = Math.min(left, rect.x) - dimOffset;
+    drawPdfExtensionLine(ctx, [left - gap, top], [dimX - gap, top], pxPerMm);
+    drawPdfExtensionLine(ctx, [left - gap, bottom], [dimX - gap, bottom], pxPerMm);
+    drawPdfDimension(ctx, [dimX, bottom], [dimX, top], formatPdfMm(panelBox.height), pxPerMm, 'left');
+
+    // Title.
+    ctx.save();
+    ctx.fillStyle = '#0f172a';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `700 ${Math.round(6 * pxPerMm)}px system-ui, Segoe UI, Arial, sans-serif`;
+    const name = item.name || `Panel ${index + 1}`;
+    ctx.fillText(name, marginMm * pxPerMm, (marginMm + 7) * pxPerMm);
+    const nameWidth = ctx.measureText(name).width;
+    ctx.font = `500 ${Math.round(4.2 * pxPerMm)}px system-ui, Segoe UI, Arial, sans-serif`;
+    ctx.fillStyle = '#475569';
+    ctx.fillText(`${formatPdfMm(panelBox.width)} × ${formatPdfMm(panelBox.height)}`, marginMm * pxPerMm + nameWidth + 4 * pxPerMm, (marginMm + 7) * pxPerMm);
+    ctx.restore();
+    return page;
+  };
+
+  // Minimal PDF writer: every page is one full-page RGB image (Flate-compressed, lossless).
+  const buildPdfFromPageCanvases = async (pages) => {
+    const encoder = new TextEncoder();
+    const chunks = [];
+    const offsets = [];
+    let length = 0;
+    const push = (data) => {
+      const bytes = typeof data === 'string' ? encoder.encode(data) : data;
+      chunks.push(bytes);
+      length += bytes.length;
+    };
+    const deflate = async (bytes) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+
+    // Objects: 1 catalog, 2 pages, then per page: page, content, image.
+    const pageObjectIds = pages.map((_, index) => 3 + index * 3);
+    push('%PDF-1.4\n%âãÏÓ\n');
+    const beginObject = (id) => { offsets[id] = length; push(`${id} 0 obj\n`); };
+    beginObject(1);
+    push('<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+    beginObject(2);
+    push(`<< /Type /Pages /Kids [${pageObjectIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>\nendobj\n`);
+
+    for (let index = 0; index < pages.length; index++) {
+      const { canvas, widthMm, heightMm } = pages[index];
+      const pageId = pageObjectIds[index];
+      const contentId = pageId + 1;
+      const imageId = pageId + 2;
+      const widthPt = (widthMm * PDF_MM_TO_PT).toFixed(2);
+      const heightPt = (heightMm * PDF_MM_TO_PT).toFixed(2);
+      const rgba = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      const rgb = new Uint8Array(canvas.width * canvas.height * 3);
+      for (let source = 0, target = 0; source < rgba.length; source += 4, target += 3) {
+        rgb[target] = rgba[source];
+        rgb[target + 1] = rgba[source + 1];
+        rgb[target + 2] = rgba[source + 2];
+      }
+      const imageData = await deflate(rgb);
+      const content = `q ${widthPt} 0 0 ${heightPt} 0 0 cm /Im${index} Do Q\n`;
+
+      beginObject(pageId);
+      push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${widthPt} ${heightPt}] /Resources << /XObject << /Im${index} ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`);
+      beginObject(contentId);
+      push(`<< /Length ${encoder.encode(content).length} >>\nstream\n${content}endstream\nendobj\n`);
+      beginObject(imageId);
+      push(`<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${imageData.length} >>\nstream\n`);
+      push(imageData);
+      push('\nendstream\nendobj\n');
+    }
+
+    const objectCount = 3 + pages.length * 3;
+    const xrefOffset = length;
+    push(`xref\n0 ${objectCount}\n0000000000 65535 f \n`);
+    for (let id = 1; id < objectCount; id++) push(`${String(offsets[id] || 0).padStart(10, '0')} 00000 n \n`);
+    push(`trailer\n<< /Size ${objectCount} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+    return new Blob(chunks, { type: 'application/pdf' });
+  };
+
+  const exportPresentationPdf = async () => {
+    if (presentationPdfBusy || !presentationItems.length) return;
+    setPresentationPdfBusy(true);
+    try {
+      const pages = [await renderPresentationOverviewPage()];
+      const panels = presentationItems.filter(item => !isPresentationImageItem(item));
+      for (let index = 0; index < panels.length; index++) {
+        pages.push(await renderPresentationPanelPage(panels[index], index));
+      }
+      const pdf = await buildPdfFromPageCanvases(pages);
+      const url = URL.createObjectURL(pdf);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'presentation.pdf';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (error) {
+      window.alert(`Could not create the PDF: ${error?.message || error}`);
+    } finally {
+      setPresentationPdfBusy(false);
+    }
   };
 
   const getInlineSvgRenderData = (svgText) => {
@@ -12380,6 +13920,27 @@ export default function App() {
   };
 
   const renderInteriorDesignBody = (design, interactiveDesign = null) => {
+    // Line thickness: draw the finished, grown/thinned shape (board coords, so no transform) —
+    // the same shape the DXF export uses.
+    const thickenedPaths = getInteriorLineThickenClippedPaths(design);
+    if (thickenedPaths) {
+      const eventProps = interactiveDesign ? {
+        onMouseDown: (e) => startInteriorDesignDrag(e, interactiveDesign, 'move'),
+        onClick: (e) => selectInteriorDesignFromCanvas(e, interactiveDesign.id)
+      } : {};
+      const cursorStyle = interactiveDesign ? { cursor: interiorDrag?.id === interactiveDesign.id && interiorDrag.mode === 'move' ? 'grabbing' : 'move' } : undefined;
+      return (
+        <path
+          d={thickenedPaths.map(fromClipperPath).filter(points => points.length >= 3)
+            .map(points => `M ${polygonPoints(points).replace(/ /g, ' L ')} Z`).join(' ')}
+          fill={design.color === 'black' ? '#000000' : '#ffffff'}
+          fillRule="evenodd"
+          {...eventProps}
+          style={cursorStyle}
+        />
+      );
+    }
+
     if (isInteriorGroup(design)) {
       const bounds = getInteriorObjectBounds(design);
       const objectTransform = getInteriorSvgTransform(design, bounds);
@@ -12399,13 +13960,16 @@ export default function App() {
         const blackContours = bentContours.filter(contour => contour.color === 'black');
 
         return (
-          <g transform={objectTransform || undefined}>
-            {whiteContours.length > 0 && (
-              <path d={buildInteriorContoursPathD(whiteContours)} fill="#ffffff" fillRule="nonzero" {...eventProps} style={cursorStyle} />
-            )}
-            {blackContours.length > 0 && (
-              <path d={buildInteriorContoursPathD(blackContours)} fill="#000000" fillRule="nonzero" {...eventProps} style={cursorStyle} />
-            )}
+          // Clip on an outer, untransformed <g> so the clip area stays fixed on the board.
+          <g clipPath={getInteriorClipPolygonsForDesign(design).length ? `url(#${getInteriorDesignClipPathId(design.id)})` : undefined}>
+            <g transform={objectTransform || undefined}>
+              {whiteContours.length > 0 && (
+                <path d={buildInteriorContoursPathD(whiteContours)} fill="#ffffff" fillRule="nonzero" {...eventProps} style={cursorStyle} />
+              )}
+              {blackContours.length > 0 && (
+                <path d={buildInteriorContoursPathD(blackContours)} fill="#000000" fillRule="nonzero" {...eventProps} style={cursorStyle} />
+              )}
+            </g>
           </g>
         );
       }
@@ -12626,7 +14190,18 @@ export default function App() {
       // Show the flat (unbent) points while actively point-editing, so dragging stays simple and
       // undistorted; the arc bend re-applies once you exit point-edit mode.
       const displayContours = design.pointEditMode !== false ? (design.contours || []) : getBentContours(design);
-      return <g clipPath={commonClipPath}><path d={buildInteriorContoursPathD(displayContours)} fill={shapeFill} fillRule="nonzero" transform={objectTransform || undefined} {...eventProps} style={cursorStyle} /></g>;
+      // Line art is mostly thin strokes, so (like the imported SVG it came from) give it a slightly
+      // wider invisible stroke to grab; the click still only counts near the white lines (see
+      // isInteriorPointOnWhiteDesignSurface), so empty areas keep working for box-select.
+      const contoursD = buildInteriorContoursPathD(displayContours);
+      return (
+        <g clipPath={commonClipPath}>
+          <g transform={objectTransform || undefined} {...eventProps} style={cursorStyle}>
+            <path d={contoursD} fill="none" stroke="transparent" strokeWidth={(IMPORTED_SVG_HIT_TOLERANCE_PX * 2) / viewZoom} pointerEvents="stroke" />
+            <path d={contoursD} fill={shapeFill} fillRule="nonzero" />
+          </g>
+        </g>
+      );
     }
 
     if (design.kind === 'line') {
@@ -12703,16 +14278,51 @@ export default function App() {
     return (
       <div className="h-[100dvh] overflow-hidden bg-slate-100 p-3">
         <div className="h-full w-full bg-white rounded-xl shadow-lg border border-slate-200 flex flex-col min-h-0">
-          <div className="shrink-0 min-h-[195px] overflow-x-auto border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="shrink-0 h-[72px] border-b border-slate-200 px-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <WorkspaceTabs workspaceMode={workspaceMode} onSwitch={switchWorkspaceMode} />
-              <div>
-                <h1 className="text-lg font-bold text-slate-800">Presentation</h1>
-                <p className="text-xs text-slate-500">{presentationItems.length} saved item{presentationItems.length === 1 ? '' : 's'}</p>
+              <div className="min-w-0">
+                <h1 className="truncate text-lg font-bold leading-tight text-slate-800">Presentation</h1>
+                <p className="truncate text-xs text-slate-500">{presentationItems.length} saved item{presentationItems.length === 1 ? '' : 's'}</p>
               </div>
+              {presentationSaveError && (
+                <div role="alert" className="max-w-md rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-[11px] font-semibold leading-snug text-red-700">
+                  {presentationSaveError}
+                </div>
+              )}
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              <button type="button" onClick={resetPresentationView} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Reset view
+              </button>
+              <button
+                type="button"
+                disabled={!presentationItems.length}
+                onClick={clearPresentationItems}
+                className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40"
+              >
+                Clear all
+              </button>
+              <button type="button" onClick={exportPresentationSvg} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                SVG
+              </button>
+              <button type="button" onClick={exportPresentationPng} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                PNG
+              </button>
+              <button
+                type="button"
+                onClick={exportPresentationPdf}
+                disabled={presentationPdfBusy || !presentationItems.length}
+                className="rounded-md bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                title="Download an A4 PDF: page 1 shows the whole presentation, then one page per panel with its width and height"
+              >
+                {presentationPdfBusy ? 'Making PDF…' : 'PDF'}
+              </button>
+            </div>
+          </div>
+
+          <ContextBar hint="Click a panel or decor item to edit it here · Shift-click to add more · Scroll to zoom, middle-drag to pan">
               {selectedPresentationItem && (
                 <>
                   {isPresentationImageItem(selectedPresentationItem) ? (
@@ -12870,28 +14480,7 @@ export default function App() {
                   </button>
                 </>
               )}
-              <button type="button" onClick={resetPresentationView} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                Reset view
-              </button>
-              <button
-                type="button"
-                disabled={!presentationItems.length}
-                onClick={clearPresentationItems}
-                className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40"
-              >
-                Clear all
-              </button>
-              <button type="button" onClick={exportPresentationSvg} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                SVG
-              </button>
-              <button type="button" onClick={exportPresentationPng} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                PNG
-              </button>
-              <button type="button" onClick={exportPresentationPdf} className="rounded-md bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800">
-                PDF
-              </button>
-            </div>
-          </div>
+          </ContextBar>
 
           <div className="relative flex-1 min-h-0 bg-white flex overflow-hidden">
             <input
@@ -13016,6 +14605,16 @@ export default function App() {
                 );
               })}
             </svg>
+            {presentationItems.length === 0 && (
+              <div className="pointer-events-none absolute inset-y-0 left-0 right-52 flex items-center justify-center p-6">
+                <div className="max-w-sm rounded-xl border border-dashed border-slate-300 bg-white/90 px-6 py-5 text-center">
+                  <p className="text-sm font-semibold text-slate-700">No panels in this presentation yet</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Use “Send to presentation” in the Interior tab or from your saved Boards, then drag decor in from the right.
+                  </p>
+                </div>
+              </div>
+            )}
             <aside className="w-52 shrink-0 border-l border-slate-200 bg-slate-50 p-3 overflow-y-auto">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div>
@@ -13127,12 +14726,12 @@ export default function App() {
           </div>
         )}
         <div className="h-full w-full bg-white rounded-xl shadow-lg border border-slate-200 flex flex-col min-h-0">
-          <div className="shrink-0 min-h-[195px] overflow-x-auto border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="shrink-0 h-[72px] border-b border-slate-200 px-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <WorkspaceTabs workspaceMode={workspaceMode} onSwitch={switchWorkspaceMode} />
-              <div>
-                <h1 className="text-lg font-bold text-slate-800">Interior Designer</h1>
-                <p className="text-xs text-slate-500">
+              <div className="min-w-0">
+                <h1 className="truncate text-lg font-bold leading-tight text-slate-800">Interior Designer</h1>
+                <p className="truncate text-xs text-slate-500">
                   {pendingPatternPathSourceId
                     ? 'Click an edge to follow (Esc to cancel)'
                     : activeInteriorShapeTool
@@ -13142,7 +14741,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex min-w-max flex-1 items-center justify-end gap-2">
+            <div className="flex shrink-0 items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={sendCurrentDesignToPresentation}
@@ -13151,9 +14750,11 @@ export default function App() {
                 Send to presentation
               </button>
             </div>
+          </div>
 
+          <ContextBar hint="Click an object to edit it here · Shift-click to add more · Drag across empty space to box-select">
             {selectedInteriorDesign && (
-              <div className="flex min-w-max items-center justify-end gap-2">
+              <>
                 <div className="min-w-0 max-w-40">
                   <p className="truncate text-xs font-semibold text-slate-700">
                     {selectedInteriorDesignIds.length > 1 ? `${selectedInteriorDesignIds.length} selected` : selectedInteriorDesign.name}
@@ -13361,16 +14962,16 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => toggleInteriorAspectLock(selectedInteriorDesign)}
+                  onClick={toggleInteriorAspectLock}
                   className={[
                     'inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium transition',
-                    selectedInteriorDesign.aspectLocked
+                    interiorAspectLocked
                       ? 'border-blue-200 bg-blue-50 text-blue-700'
                       : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                   ].join(' ')}
-                  title={selectedInteriorDesign.aspectLocked ? 'Unlock proportions' : 'Lock proportions'}
+                  title={interiorAspectLocked ? 'Proportions locked for all items — click to unlock' : 'Lock proportions for all items'}
                 >
-                  {selectedInteriorDesign.aspectLocked ? <Lock size={14} /> : <Unlock size={14} />}
+                  {interiorAspectLocked ? <Lock size={14} /> : <Unlock size={14} />}
                 </button>
 
                 <button
@@ -13402,6 +15003,70 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => (interiorAreaPick ? setInteriorAreaPick(null) : startInteriorAreaClipPick())}
+                  className={[
+                    'inline-flex shrink-0 items-center justify-center rounded-md border px-2 py-1.5 text-xs font-medium',
+                    interiorAreaPick
+                      ? 'border-orange-300 bg-orange-50 text-orange-700'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  ].join(' ')}
+                  title="Keep the selected design(s) inside one area of the panel: then click an island — a region of one color completely surrounded by the other (e.g. one section of a panel divided by white lines)"
+                >
+                  Clip to area
+                </button>
+                {selectedInteriorDesignItems.some(design => design.clipArea) && (
+                  <button
+                    type="button"
+                    onClick={removeInteriorAreaClip}
+                    className="inline-flex shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    title="Let the selected design(s) spread over the whole panel again"
+                  >
+                    Remove area
+                  </button>
+                )}
+                {(() => {
+                  const areaDesign = selectedInteriorDesignItems.find(design => design.clipArea);
+                  if (!areaDesign) return null;
+                  const area = areaDesign.clipArea;
+                  const marginOn = area.marginEnabled !== false && area.margin !== undefined;
+                  const marginValue = n(area.margin, interiorMargin);
+                  return (
+                    <div
+                      className="flex shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1"
+                      title="Like 'Margin & Clip' for the panel, but for this area: keep the design this far inside the area's borders"
+                    >
+                      <label className="flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                        <input
+                          type="checkbox"
+                          checked={marginOn}
+                          onChange={(e) => updateInteriorAreaClipMargin({ marginEnabled: e.target.checked, margin: marginValue })}
+                        />
+                        Area margin
+                      </label>
+                      <input
+                        key={`${areaDesign.id}-${marginValue}`}
+                        type="number"
+                        min={0}
+                        step={1}
+                        disabled={!marginOn}
+                        defaultValue={marginValue}
+                        onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                        onBlur={(e) => {
+                          const value = Number(e.currentTarget.value);
+                          if (e.currentTarget.value === '' || !Number.isFinite(value)) {
+                            e.currentTarget.value = String(marginValue);
+                            return;
+                          }
+                          if (Math.max(0, value) !== marginValue) updateInteriorAreaClipMargin({ margin: Math.max(0, value) });
+                        }}
+                        className="h-7 w-14 rounded border border-slate-200 px-1.5 text-xs text-slate-700 disabled:opacity-40"
+                      />
+                      <span className="text-[11px] text-slate-400">mm</span>
+                    </div>
+                  );
+                })()}
+                <button
+                  type="button"
                   disabled={linkedSvgLibraryStatus !== 'connected' || linkedSvgLibraryBusy}
                   onClick={saveSelectedInteriorDesignToSvgLibrary}
                   className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
@@ -13412,15 +15077,15 @@ export default function App() {
                   Save to library
                 </button>
 
-                {isImportedInteriorSvg(selectedInteriorDesign) && (
+                {selectedInteriorDesign.kind !== 'patternAlongPath' && selectedInteriorDesign.kind !== 'eraser' && (
                   <button
                     type="button"
                     onClick={() => {
                       setPendingPatternPathSourceId(selectedInteriorDesign.id);
                       setInteriorSelection([]);
                     }}
-                    className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                    title="Repeat this SVG along an edge you pick from another shape"
+                    className="inline-flex shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    title="Repeat this design along an edge you pick from another shape (drawn shapes repeat exactly as they look)"
                   >
                     Pattern along path
                   </button>
@@ -13434,6 +15099,20 @@ export default function App() {
                     title="Convert to an editable shape so every corner/point can be dragged independently"
                   >
                     Edit points
+                  </button>
+                )}
+
+                {canInteriorDesignBeCut(selectedInteriorDesign) && selectedInteriorDesignIds.length <= 1 && (
+                  <button
+                    type="button"
+                    onClick={() => (interiorCut ? setInteriorCut(null) : startInteriorCut(selectedInteriorDesign))}
+                    className={[
+                      'inline-flex shrink-0 items-center justify-center rounded-md border px-2 py-1.5 text-xs font-medium',
+                      interiorCut ? 'border-red-400 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    ].join(' ')}
+                    title="Split this SVG into two separate items along a line you shape by dragging its points"
+                  >
+                    {interiorCut ? 'Cancel cut' : 'Cut'}
                   </button>
                 )}
 
@@ -13463,13 +15142,54 @@ export default function App() {
                         ? 'Add a draggable bend line through the middle of the group — every shape inside follows it as you drag the points'
                         : selectedInteriorDesign.kind === 'patternAlongPath'
                           ? 'Add a draggable bend line through the middle of the pattern — every repeated instance follows it as you drag the points'
-                          : 'Add a draggable bend line through the middle of the shape — drag the points to reshape it')}
+                          : isImportedInteriorSvg(selectedInteriorDesign)
+                            ? 'Add a draggable bend line through the middle of the SVG — it becomes an editable point shape (curves are kept as they are cut), then drag the points to reshape it'
+                            : 'Add a draggable bend line through the middle of the shape — drag the points to reshape it')}
                   >
-                    {selectedInteriorDesign.bendPoints ? 'Remove bend line' : 'Add bend line'}
+                    {selectedInteriorDesign.followTop ? 'Stop following top' : selectedInteriorDesign.bendPoints ? 'Remove bend line' : 'Add bend line'}
                   </button>
                 )}
 
-                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && selectedInteriorDesign.bendPoints && (
+                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && !selectedInteriorDesign.bendPoints && hasArcTop && (
+                  <button
+                    type="button"
+                    onClick={() => followInteriorDesignToTopCurve(selectedInteriorDesign)}
+                    className="inline-flex shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    title="Bend this design along the frame's curved top — the exact same arcs, parallel at its current distance below the top. It stays linked: change the frame's curve and the design follows."
+                  >
+                    Follow top curve
+                  </button>
+                )}
+
+                {selectedInteriorDesign.followTop && (
+                  <label
+                    className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500"
+                    title="Distance from the frame's curved top down to the design's top edge, in mm. Dragging the design up or down changes it too."
+                  >
+                    Gap from top
+                    <input
+                      key={`${selectedInteriorDesign.id}-${selectedInteriorDesign.followTop.originY}-${getInteriorFollowTopGap(selectedInteriorDesign)?.toFixed(2)}`}
+                      type="number"
+                      min={0}
+                      step={1}
+                      defaultValue={Math.round((getInteriorFollowTopGap(selectedInteriorDesign) ?? 0) * 100) / 100}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                        if (e.key === 'Escape') {
+                          e.currentTarget.value = String(Math.round((getInteriorFollowTopGap(selectedInteriorDesign) ?? 0) * 100) / 100);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      onBlur={(e) => {
+                        if (e.currentTarget.value === '') return;
+                        setInteriorFollowTopGap(selectedInteriorDesign, Number(e.currentTarget.value));
+                      }}
+                      className="h-8 w-16 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700"
+                    />
+                  </label>
+                )}
+
+                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && selectedInteriorDesign.bendPoints && !selectedInteriorDesign.followTop && (
                   <button
                     type="button"
                     onClick={() => addInteriorBendPoint(selectedInteriorDesign)}
@@ -13480,21 +15200,77 @@ export default function App() {
                   </button>
                 )}
 
-                {(isImportedInteriorSvg(selectedInteriorDesign) || selectedInteriorDesign.kind === 'patternAlongPath') && (
-                  <label className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                    Line thickness
+                {canInteriorDesignHaveBendLine(selectedInteriorDesign) && selectedInteriorDesign.bendPoints && !selectedInteriorDesign.followTop && (
+                  <label
+                    className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500"
+                    title={`Type how many bend points you want (3–${MAX_INTERIOR_BEND_POINTS}) and press Enter — they're spread evenly along the current bend line`}
+                  >
+                    Points
                     <input
+                      // Re-mounts when the selection or point count changes, so it always shows the current count.
+                      key={`${selectedInteriorDesign.id}-${selectedInteriorDesign.bendPoints.length}`}
                       type="number"
-                      min="0"
-                      step="0.1"
-                      value={selectedInteriorDesign.lineThicken ?? 0}
-                      onChange={e => updateInteriorDesign(selectedInteriorDesign.id, { lineThicken: e.target.value === '' ? '' : Math.max(0, Number(e.target.value)) })}
-                      onBlur={() => updateInteriorDesign(selectedInteriorDesign.id, { lineThicken: Math.max(0, n(selectedInteriorDesign.lineThicken, 0)) })}
-                      className="w-16 rounded-md border bg-white p-1.5 text-xs text-slate-900"
-                      title="Grows all black lines/fills of this SVG outward by this amount (mm), all around"
+                      min={3}
+                      max={MAX_INTERIOR_BEND_POINTS}
+                      step={1}
+                      defaultValue={selectedInteriorDesign.bendPoints.length}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                        if (e.key === 'Escape') {
+                          e.currentTarget.value = String(selectedInteriorDesign.bendPoints.length);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const value = Number(e.currentTarget.value);
+                        if (!Number.isFinite(value) || e.currentTarget.value === '') {
+                          e.currentTarget.value = String(selectedInteriorDesign.bendPoints.length);
+                          return;
+                        }
+                        setInteriorBendPointCount(selectedInteriorDesign, value);
+                        e.currentTarget.value = String(Math.round(clamp(value, 3, MAX_INTERIOR_BEND_POINTS)));
+                      }}
+                      className="h-8 w-14 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700"
                     />
                   </label>
                 )}
+
+                {selectedInteriorDesign.kind !== 'eraser' && (() => {
+                  // A group passes the value to everything inside it (a bent group uses its own).
+                  const withThicken = (item, value) => (isInteriorGroup(item)
+                    ? { ...item, lineThicken: value, children: (item.children || []).map(child => withThicken(child, value)) }
+                    : { ...item, lineThicken: value });
+                  const setThicken = (value) => {
+                    const updated = withThicken(selectedInteriorDesign, value);
+                    updateInteriorDesign(selectedInteriorDesign.id, isInteriorGroup(updated)
+                      ? { lineThicken: value, children: updated.children }
+                      : { lineThicken: value });
+                  };
+                  const lost = n(selectedInteriorDesign.lineThicken, 0) < 0
+                    ? (getInteriorLineThickenRegion(selectedInteriorDesign)?.lost || 0)
+                    : 0;
+                  return (
+                    <label
+                      className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500"
+                      title="Makes the whole shape bolder (+) or thinner (−) by this amount in mm, all around, after bends and other changes. Corners stay sharp. Thinning removes parts narrower than twice the amount."
+                    >
+                      Line thickness
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={selectedInteriorDesign.lineThicken ?? 0}
+                        onChange={e => setThicken(e.target.value === '' || e.target.value === '-' ? e.target.value : Number(e.target.value))}
+                        onBlur={() => setThicken(n(selectedInteriorDesign.lineThicken, 0))}
+                        className="w-16 rounded-md border bg-white p-1.5 text-xs text-slate-900"
+                      />
+                      {lost > 0 && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                          {lost} part{lost === 1 ? '' : 's'} vanished
+                        </span>
+                      )}
+                    </label>
+                  );
+                })()}
 
                 {selectedInteriorDesign.kind === 'patternAlongPath' && (
                   <>
@@ -13592,13 +15368,13 @@ export default function App() {
                   type="button"
                   onClick={deleteSelectedInteriorDesign}
                   className="inline-flex items-center justify-center rounded-md border border-red-200 bg-red-50 p-1.5 text-red-700 hover:bg-red-100"
-                  title="Delete selected SVG"
+                  title="Delete selected"
                 >
                   <Trash2 size={14} />
                 </button>
-              </div>
+              </>
             )}
-          </div>
+          </ContextBar>
 
           <div className="flex-1 min-h-0 overflow-hidden p-3 flex gap-3">
             <div className="w-72 max-h-full min-h-0 shrink-0 overflow-y-auto rounded-lg border bg-slate-50 p-3 space-y-3">
@@ -14072,6 +15848,41 @@ export default function App() {
               }}
               onDrop={handleInteriorSvgLibraryDrop}
             >
+              {interiorAreaPick && (
+                <div className="pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center px-4">
+                  <div className="pointer-events-auto flex items-center gap-3 rounded-full bg-slate-900/90 px-4 py-2 text-xs font-medium text-white shadow-lg">
+                    <span>Click the area the design should stay inside</span>
+                    <button
+                      type="button"
+                      onClick={() => setInteriorAreaPick(null)}
+                      className="rounded-full bg-white/15 px-2 py-0.5 text-[11px] hover:bg-white/25"
+                    >
+                      Cancel (Esc)
+                    </button>
+                  </div>
+                </div>
+              )}
+              {interiorCut && (
+                <div className="pointer-events-none absolute inset-x-0 top-16 z-10 flex justify-center px-4">
+                  <div className="pointer-events-auto flex items-center gap-3 rounded-full bg-slate-900/90 px-4 py-2 text-xs font-medium text-white shadow-lg">
+                    <span>Drag the points to shape the cut. Drag a + to add a point, right-click a point to remove it.</span>
+                    <button
+                      type="button"
+                      onClick={applyInteriorCut}
+                      className="rounded-full bg-red-500 px-2.5 py-0.5 text-[11px] font-semibold hover:bg-red-400"
+                    >
+                      Apply cut (Enter)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInteriorCut(null)}
+                      className="rounded-full bg-white/15 px-2 py-0.5 text-[11px] hover:bg-white/25"
+                    >
+                      Cancel (Esc)
+                    </button>
+                  </div>
+                </div>
+              )}
               <svg
                 width="100%"
                 height="100%"
@@ -14104,8 +15915,44 @@ export default function App() {
                   if (interiorShapeDraft?.kind !== 'arc') setInteriorShapeDraft(null);
                 }}
                 onClick={handleInteriorCanvasClick}
+                // While choosing a "Clip to area" island, left clicks pick an area instead of
+                // selecting/dragging anything (middle-drag panning and wheel zoom still work).
+                onMouseDownCapture={interiorCut ? handleInteriorCutMouseDown : pendingPatternPathSourceId ? (e) => {
+                  // Picking a path edge: the click below confirms it, so don't select/drag the
+                  // (usually white) shape whose edge is being clicked.
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                } : interiorAreaPick ? (e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const island = findInteriorIslandAt(interiorAreaPick.islands, getSvgPoint(e));
+                  if (!island) {
+                    showInteriorPositionMessage('Click inside an area of the panel (Esc to cancel).');
+                    return;
+                  }
+                  // The click that follows this press must not reselect/deselect anything.
+                  interiorSelectionJustFinishedRef.current = true;
+                  interiorSuppressNextObjectClickRef.current = true;
+                  setTimeout(() => {
+                    interiorSelectionJustFinishedRef.current = false;
+                    interiorSuppressNextObjectClickRef.current = false;
+                  }, 0);
+                  applyInteriorAreaClip(island);
+                } : undefined}
+                onMouseMoveCapture={interiorCut ? handleInteriorCutMouseMove : interiorAreaPick ? (e) => {
+                  const island = findInteriorIslandAt(interiorAreaPick.islands, getSvgPoint(e));
+                  if (island !== interiorAreaPick.hovered) setInteriorAreaPick(prev => (prev ? { ...prev, hovered: island } : prev));
+                } : undefined}
+                onClickCapture={interiorCut ? (e) => e.stopPropagation() : pendingPatternPathSourceId ? (e) => {
+                  e.stopPropagation();
+                  handleInteriorCanvasClick(e);
+                } : interiorAreaPick ? (e) => e.stopPropagation() : undefined}
                 style={{
-                  cursor: panState
+                  cursor: interiorAreaPick
+                    ? (interiorAreaPick.hovered ? 'pointer' : 'not-allowed')
+                    : panState
                     ? 'grabbing'
                     : activeTool === 'measure'
                       ? 'crosshair'
@@ -14120,15 +15967,22 @@ export default function App() {
                   <clipPath id="interior-margin-clip" clipPathUnits="userSpaceOnUse">
                     <path d={buildInteriorMarginPath()} />
                   </clipPath>
-                  {flattenInteriorDesigns(interiorDesigns).map(design => {
+                  {[
+                    ...flattenInteriorDesigns(interiorDesigns),
+                    // A bent group is drawn as one shape, so it needs its own clip too.
+                    ...flattenInteriorDesignsForExport(interiorDesigns).filter(isInteriorGroup)
+                  ].map(design => {
                     const clipPolygons = getInteriorClipPolygonsForDesign(design);
                     if (!clipPolygons.length) return null;
 
                     return (
                       <clipPath key={design.id} id={getInteriorDesignClipPathId(design.id)} clipPathUnits="userSpaceOnUse">
-                        {clipPolygons.map((points, index) => (
-                          <polygon key={`${design.id}-clip-${index}`} points={polygonPoints(points)} />
-                        ))}
+                        {/* One even-odd path: the clip result never overlaps itself, so this keeps
+                            holes (e.g. a clip area with an island inside it) as holes. */}
+                        <path
+                          clipRule="evenodd"
+                          d={clipPolygons.map(points => `M ${polygonPoints(points).replace(/ /g, ' L ')} Z`).join(' ')}
+                        />
                       </clipPath>
                     );
                   })}
@@ -14181,10 +16035,10 @@ export default function App() {
                   const strokeWidth = Math.max(0.5, n(design.thickness, 8)) * scale;
                   const arcBandPoints = design.kind === 'arc' ? getInteriorArcBandPoints(design) : [];
                   const objectTransform = getInteriorSvgTransform(design, bounds);
-                  const [outlineCx, outlineCy] = getInteriorTransformCenter(bounds);
-                  const selectionOutlineTransform = n(design.rotation, 0)
-                    ? `rotate(${n(design.rotation, 0)} ${outlineCx * scale} ${outlineCy * scale})`
-                    : undefined;
+                  // The selection box hugs the shape as drawn (its bent box when it has a bend line)
+                  // and is transformed exactly like the shape itself, so it stays on the shape
+                  // whatever its rotation/mirroring.
+                  const displayBounds = selected ? getInteriorObjectDisplayBounds(design) : bounds;
 
                   return (
                     <g key={design.id} pointerEvents={(activeInteriorShapeTool || activeTool === 'measure' || activeTool === 'angle') ? 'none' : 'auto'}>
@@ -14319,13 +16173,13 @@ export default function App() {
                         renderInteriorDesignBody(design, design)
                       )}
 
-                      {selected && selectedInteriorDesignIds.length <= 1 && !showInteriorExportPreview && (
-                        <g transform={selectionOutlineTransform}>
+                      {selected && selectedInteriorDesignIds.length <= 1 && !showInteriorExportPreview && !interiorCut && (
+                        <g transform={objectTransform || undefined}>
                           <rect
-                            x={bounds.x * scale}
-                            y={bounds.y * scale}
-                            width={bounds.width * scale}
-                            height={bounds.height * scale}
+                            x={displayBounds.x * scale}
+                            y={displayBounds.y * scale}
+                            width={displayBounds.width * scale}
+                            height={displayBounds.height * scale}
                             fill="none"
                             stroke="#2563eb"
                             strokeWidth={1.5 / viewZoom}
@@ -14653,6 +16507,128 @@ export default function App() {
                   <rect x={hoverSnap[0] * scale - 5 / viewZoom} y={hoverSnap[1] * scale - 5 / viewZoom} width={10 / viewZoom} height={10 / viewZoom} fill="none" stroke="#2563eb" strokeWidth={2 / viewZoom} />
                 )}
 
+                {/* "Clip to area" margin guide for the selected design(s), like the panel margin guide. */}
+                {!showInteriorExportPreview && !interiorAreaPick && (() => {
+                  const seen = new Set();
+                  return selectedInteriorDesignItems
+                    .map(design => design.clipArea)
+                    .filter(area => area && area.marginEnabled !== false && n(area.margin, 0) > 0 && !seen.has(area.paths) && seen.add(area.paths))
+                    .map((area, index) => (
+                      <path
+                        key={`area-margin-guide-${index}`}
+                        d={getInteriorClipAreaPaths(area).map(fromClipperPath)
+                          .map(points => `M ${polygonPoints(points).replace(/ /g, ' L ')} Z`).join(' ')}
+                        fill="none"
+                        stroke="#22c55e"
+                        strokeWidth={2 / viewZoom}
+                        strokeDasharray={`${8 / viewZoom} ${5 / viewZoom}`}
+                        pointerEvents="none"
+                      />
+                    ));
+                })()}
+
+                {/* Cut tool: the two sides tinted, the cut line, and its draggable points. */}
+                {interiorCut && (() => {
+                  const design = interiorDesigns.find(item => item.id === interiorCut.designId);
+                  const result = design ? getInteriorCutPreview(design, interiorCut.points) : null;
+                  const cutPoints = interiorCut.points;
+                  const clipped = design && getInteriorClipPolygonsForDesign(design).length
+                    ? `url(#${getInteriorDesignClipPathId(design.id)})`
+                    : undefined;
+                  return (
+                    <g>
+                      <g pointerEvents="none" clipPath={clipped}>
+                        {result && (
+                          <>
+                            <clipPath id="interior-cut-side-clip" clipPathUnits="userSpaceOnUse">
+                              <polygon points={polygonPoints(result.side)} clipRule="evenodd" />
+                            </clipPath>
+                            <path d={result.pathD} fill="#fb923c" />
+                            <path d={result.pathD} fill="#38bdf8" clipPath="url(#interior-cut-side-clip)" />
+                          </>
+                        )}
+                      </g>
+                      {result && [[result.start, cutPoints[0]], [cutPoints[cutPoints.length - 1], result.end]].map(([a, b], index) => (
+                        <line
+                          key={`ext-${index}`}
+                          x1={a[0] * scale} y1={a[1] * scale} x2={b[0] * scale} y2={b[1] * scale}
+                          stroke="#dc2626"
+                          strokeOpacity={0.6}
+                          strokeWidth={1.5 / viewZoom}
+                          strokeDasharray={`${5 / viewZoom} ${5 / viewZoom}`}
+                          pointerEvents="none"
+                        />
+                      ))}
+                      <polyline points={polygonPoints(cutPoints)} fill="none" stroke="#dc2626" strokeWidth={2 / viewZoom} pointerEvents="none" />
+                      {interiorCut.dragIndex === null && cutPoints.slice(1).map((point, index) => {
+                        const x = (cutPoints[index][0] + point[0]) / 2 * scale;
+                        const y = (cutPoints[index][1] + point[1]) / 2 * scale;
+                        const arm = 3.5 / viewZoom;
+                        return (
+                          <g key={`insert-${index}`}>
+                            <circle data-cut-insert={index + 1} cx={x} cy={y} r={7 / viewZoom} fill="#ffffff" stroke="#dc2626" strokeWidth={1.5 / viewZoom} style={{ cursor: 'copy' }} />
+                            <path d={`M ${x - arm} ${y} H ${x + arm} M ${x} ${y - arm} V ${y + arm}`} stroke="#dc2626" strokeWidth={1.5 / viewZoom} pointerEvents="none" />
+                          </g>
+                        );
+                      })}
+                      {cutPoints.map((point, index) => (
+                        <circle
+                          key={`cut-${index}`}
+                          data-cut-point={index}
+                          cx={point[0] * scale}
+                          cy={point[1] * scale}
+                          r={7 / viewZoom}
+                          fill="#dc2626"
+                          stroke="white"
+                          strokeWidth={1.5 / viewZoom}
+                          style={{ cursor: 'move' }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            removeInteriorCutPoint(index);
+                          }}
+                        />
+                      ))}
+                    </g>
+                  );
+                })()}
+
+                {/* "Clip to area": highlight the island under the mouse. */}
+                {interiorAreaPick?.hovered && (
+                  <path
+                    pointerEvents="none"
+                    fillRule="evenodd"
+                    fill="rgba(249, 115, 22, 0.35)"
+                    stroke="#f97316"
+                    strokeWidth={2.5 / viewZoom}
+                    d={[interiorAreaPick.hovered.outer, ...interiorAreaPick.hovered.holes]
+                      .map(points => `M ${polygonPoints(points).replace(/ /g, ' L ')} Z`).join(' ')}
+                  />
+                )}
+
+                {/* While a bend control point is dragged: where it can snap (ear outer-edge midpoints). */}
+                {interiorDrag?.mode === 'point' && String(interiorDrag.handle).startsWith('bend-') && !showInteriorExportPreview && (
+                  <g pointerEvents="none">
+                    {getInteriorEarSnapTargets().map((target, index) => {
+                      const snapped = interiorDrag.bendSnapTarget
+                        && Math.abs(interiorDrag.bendSnapTarget[0] - target[0]) < 0.001
+                        && Math.abs(interiorDrag.bendSnapTarget[1] - target[1]) < 0.001;
+                      return (
+                        <circle
+                          key={`ear-snap-${index}`}
+                          data-ear-snap-target={snapped ? 'active' : 'idle'}
+                          cx={target[0] * scale}
+                          cy={target[1] * scale}
+                          r={(snapped ? 9 : 5) / viewZoom}
+                          fill={snapped ? 'rgba(249, 115, 22, 0.25)' : 'white'}
+                          stroke="#f97316"
+                          strokeWidth={(snapped ? 2.5 : 1.5) / viewZoom}
+                        />
+                      );
+                    })}
+                  </g>
+                )}
+
                 {pendingPatternPathSourceId && hoveredPatternPathEdge && (
                   <polyline
                     points={polygonPoints(hoveredPatternPathEdge.points)}
@@ -14703,6 +16679,14 @@ export default function App() {
                 >
                   Save board
                 </button>
+                {savedBoardsSaveError && (
+                  <div
+                    role="alert"
+                    className="max-w-64 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-semibold leading-snug text-red-700 shadow-sm"
+                  >
+                    {savedBoardsSaveError}
+                  </div>
+                )}
                 <div className="relative">
                   <button
                     type="button"
@@ -14825,6 +16809,18 @@ export default function App() {
                               </div>
                               <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
                                 <span className="font-medium text-slate-600">Board {savedInteriorBoards.length - index}</span>
+                                {(() => {
+                                  // Frame size it was saved with (older boards: from their saved settings).
+                                  const boardWidth = n(board.frame?.width, n(board.settings?.width, 0));
+                                  const boardHeight = n(board.frame?.height, n(board.settings?.height, 0));
+                                  if (!boardWidth || !boardHeight) return null;
+                                  const format = (value) => (Math.round(value * 10) / 10).toString();
+                                  return (
+                                    <span className="rounded bg-white px-1.5 py-0.5 font-semibold text-slate-700 ring-1 ring-slate-200" title="Frame width × height">
+                                      {format(boardWidth)} × {format(boardHeight)} mm
+                                    </span>
+                                  );
+                                })()}
                                 <span>{new Date(board.createdAt || Date.now()).toLocaleDateString()}</span>
                               </div>
                             </div>
@@ -14895,7 +16891,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="w-56 max-h-full min-h-0 shrink-0 overflow-y-auto rounded-lg border bg-slate-50 p-3">
+            <div className="w-60 max-h-full min-h-0 shrink-0 overflow-y-auto rounded-lg border bg-slate-50 p-3">
               <div className="flex items-center gap-2 mb-3">
                 <Wrench size={18} className="text-slate-700" />
                 <div>
@@ -14960,21 +16956,22 @@ export default function App() {
                       ['rect', Square, 'Rectangle'],
                       ['ellipse', Circle, 'Ellipse'],
                       ['line', Minus, 'Line'],
-                      ['arc', DraftingCompass, '3-point arc']
-                    ].map(([kind, Icon, label]) => (
+                      ['arc', DraftingCompass, '3-point arc', '3-pt arc']
+                    ].map(([kind, Icon, label, shortLabel]) => (
                       <button
                         key={kind}
                         type="button"
                         onClick={() => selectInteriorShapeTool(kind)}
+                        title={label}
                         className={[
-                          'flex items-center gap-2 rounded-md border px-2 py-2 text-xs font-medium transition',
+                          'flex items-center gap-1.5 rounded-md border px-1.5 py-2 text-xs font-medium transition',
                           activeInteriorShapeTool === kind
                             ? 'border-blue-400 bg-blue-50 text-blue-700'
                             : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
                         ].join(' ')}
                       >
                         <Icon size={15} />
-                        <span className="truncate">{label}</span>
+                        <span className="truncate">{shortLabel || label}</span>
                       </button>
                     ))}
                   </div>
